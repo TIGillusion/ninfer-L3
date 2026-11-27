@@ -55,6 +55,19 @@ constexpr std::size_t kAlign = 4096;
 // a thread_local would pin one image per worker (12 x 154 MiB = 1.8 GiB).
 constexpr std::size_t kSmallBounceMax = 8U << 20;
 
+// The bounce allocator must stay portable: the L3 line also builds on Linux,
+// where only the POSIX aligned allocation exists.
+#if defined(_WIN32)
+void* aligned_bounce_alloc(std::size_t bytes) { return _aligned_malloc(bytes, kAlign); }
+void aligned_bounce_free(void* ptr) { _aligned_free(ptr); }
+#else
+void* aligned_bounce_alloc(std::size_t bytes) {
+    void* raw = nullptr;
+    return posix_memalign(&raw, kAlign, bytes) == 0 ? raw : nullptr;
+}
+void aligned_bounce_free(void* ptr) { std::free(ptr); }
+#endif
+
 struct AlignedBounce {
     std::byte* ptr = nullptr;
     bool heap = false;
@@ -66,7 +79,7 @@ struct AlignedBounce {
             auto addr = reinterpret_cast<std::uintptr_t>(store.data());
             ptr = reinterpret_cast<std::byte*>((addr + kAlign - 1) & ~static_cast<std::uintptr_t>(kAlign - 1));
         } else {
-            ptr = static_cast<std::byte*>(_aligned_malloc(bytes + kAlign, kAlign));
+            ptr = static_cast<std::byte*>(aligned_bounce_alloc(bytes + kAlign));
             heap = ptr != nullptr;
             // Do not zero-fill the whole 146 MiB buffer here: reads overwrite
             // the entire slot_pitch_ from disk, and upsert_page explicitly
@@ -74,7 +87,7 @@ struct AlignedBounce {
         }
     }
     ~AlignedBounce() {
-        if (heap) { _aligned_free(ptr); }
+        if (heap) { aligned_bounce_free(ptr); }
     }
     AlignedBounce(const AlignedBounce&) = delete;
     AlignedBounce& operator=(const AlignedBounce&) = delete;
