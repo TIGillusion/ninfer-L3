@@ -216,13 +216,8 @@ Free -> Materializing -> Active -> TerminalPending -> Free
 
 请求只有在 materialization 的物理结果和逻辑结果均成功采用后才能进入 Active。Terminal request
 必须保留 active ownership，直到完整 checkpoint 被发布或全部 active resources 被释放。
-Streaming request 在物化结果采用后、任何输出 delta 前发布一次 `GenerationStart`；其中的
-prompt token 和 reused-prefix token 反映物化实际建立的前缀。盘恢复失败时从零开始 prefill，并报告零命中。
-
-盘恢复由物化槽自己的 worker 执行。边界线程完成 pressure、预留设备页和状态槽，再把固定的
-读写视图交给 worker。每个 worker 独占本槽的 pinned scratch 和 CUDA transfer stream。
-当第一槽只剩盘读取和 H2D 时，第二槽可以开始物化。两个槽的资源预留和结果发布仍逐个在边界处理。
-取消和失败先收回本槽的磁盘与 DMA 借用，随后释放页和状态槽。
+Streaming request 在 admission 选择提交后、任何输出 delta 前发布一次 `GenerationStart`；其中的
+prompt token 和 reused-prefix token 是已提交的资源选择事实，不等待 prefill 完成。
 
 Control lane、StateImage slot、KV execution row 和 decode batch row 是不同身份：
 
@@ -290,9 +285,7 @@ Session key 只是查找提示，不拥有 continuation。每个请求进入 Eng
 Scheduler 先确定唯一可尝试的 waiting request，ResourceManager 再为它选择缓存与资源终态。
 资源条件不能反向改变 FIFO 所有权。
 
-FIFO head 暂时受已准入请求阻塞时，Scheduler 冻结 protected head 的 donor set。准入在预留成功时提交，
-因此仍在物化的请求和已激活请求一并进入该快照。FIFO head 变化可开启新纪元，已经提交的旧纪元
-借用者属于新纪元的既有请求。物化完成只发布执行状态，保持既有的准入归属。
+FIFO head 暂时受 active incumbents 阻塞时，Scheduler 记录 protected head 和必须结束的 donor set。
 后续请求只有在 Program 证明以下条件时才能 backfill：
 
 > borrower 持续占用其完整 active reservation 后，既定 donor set 结束仍足以让 head 以

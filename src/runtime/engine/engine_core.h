@@ -3,7 +3,6 @@
 // Small fixed-capacity request execution for every backend.
 
 #include "core/device.h"
-#include "core/disk_kv_log.h"
 #include "core/nvtx.h"
 #include "ninfer/types.h"
 #include "runtime/contract/types.h"
@@ -60,7 +59,7 @@ public:
     using FifoSnapshot       = typename Scheduling::FifoSnapshot;
     using RoundMembership    = typename Scheduling::RoundMembership;
     using ControlMembership  = typename Scheduling::ControlMembership;
-    using CommittedAdmissionSet = typename Scheduling::CommittedAdmissionSet;
+    using ActiveAdmissionSet = typename Scheduling::ActiveAdmissionSet;
     using ExecutionAction    = typename Scheduling::ExecutionAction;
     using AdmissionGrant     = typename Scheduling::AdmissionGrant;
     using ResourceManagement = ResourceManager<Package>;
@@ -111,42 +110,15 @@ public:
             }
             worker_loop();
         });
-        // Boundary stall watchdog: the boundary loop names its phase through
-        // boundary_mark, but when ONE call inside a stage freezes (the 2026-11-14
-        // native wedge: 41s of total log silence between a materialize reserve and
-        // its seed begin), no component heartbeat ever fires because the loop
-        // never returns. This thread only reads the stage atomics, so it keeps
-        // naming the frozen stage while everything else is silent. Threshold 10s:
-        // a legitimate round (prefill-yield cap 5s + chunk) always re-marks well
-        // under it; the observed wedges ran 20-47s.
-        watchdog_ = std::thread([this] {
-            std::int64_t last_log_ns = 0;
-            while (!watchdog_stop_.load(std::memory_order_acquire)) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-                const std::int64_t age = boundary_stage_age_ns();
-                if (age < 10'000'000'000LL) { continue; }
-                const std::int64_t now = Clock::now().time_since_epoch().count();
-                if (now - last_log_ns < 10'000'000'000LL) { continue; }
-                last_log_ns = now;
-                disk_kv_logf('W', "engine-loop",
-                             "boundary stalled | stage=%s age_ms=%lld",
-                             boundary_stage_.load(std::memory_order_acquire),
-                             static_cast<long long>(age / 1'000'000LL));
-            }
-        });
         try {
             started.get();
         } catch (...) {
-            watchdog_stop_.store(true, std::memory_order_release);
-            if (watchdog_.joinable()) { watchdog_.join(); }
             if (worker_.joinable()) { worker_.join(); }
             throw;
         }
     }
 
     ~EngineCore() noexcept {
-        watchdog_stop_.store(true, std::memory_order_release);
-        if (watchdog_.joinable()) { watchdog_.join(); }
         {
             std::lock_guard lock(queue_mutex_);
             stopping_ = true;
@@ -599,7 +571,6 @@ private:
         detail_range.emplace(nvtx::Name::StatsPublication, nvtx::Category::Control);
         RuntimeStats snapshot = cumulative_stats_;
         resources_.populate_runtime_stats(*instance_.program, snapshot);
-        snapshot.boundary_stage = boundary_stage_.load(std::memory_order_acquire);
         {
             std::lock_guard lock(queue_mutex_);
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
@@ -749,6 +720,8 @@ private:
         LaneId destination;
         GenerationBudget budget;
         RequestPlanSummary summary;
+        BackfillClass backfill_class   = BackfillClass::None;
+        std::uint64_t protection_epoch = 0;
         Clock::time_point started;
     };
 
@@ -1471,10 +1444,14 @@ private:
         if (begin.reused_prompt_tokens > begin.prompt_tokens) {
             throw std::logic_error("admitted prefix exceeds its prompt");
         }
+        // L3 (disk) restore: a failed seed revises the runtime summary down to
+        // the honest reuse (0). The runtime may under-report the reuse but
+        // never exceed the admitted promise; the per-unit accounting always
+        // follows the ACTUAL summary so the prefill contract stays exact.
         if (progress.summary.prompt_tokens != begin.prompt_tokens ||
             progress.summary.prefix_reuse_path != begin.prefix_reuse_path ||
-            progress.summary.reused_prompt_tokens != begin.reused_prompt_tokens) {
-            throw std::logic_error("runtime Begin summary differs from the adopted request");
+            progress.summary.reused_prompt_tokens > begin.reused_prompt_tokens) {
+            throw std::logic_error("runtime Begin summary exceeds the committed admission");
         }
         const std::uint32_t suffix_tokens =
             begin.prompt_tokens - progress.summary.reused_prompt_tokens;
@@ -1503,7 +1480,7 @@ private:
         if (!request->admitted_begin ||
             progress.summary.prompt_tokens != request->admitted_begin->prompt_tokens ||
             progress.summary.prefix_reuse_path != request->admitted_begin->prefix_reuse_path ||
-            progress.summary.reused_prompt_tokens != request->admitted_begin->reused_prompt_tokens) {
+            progress.summary.reused_prompt_tokens > request->admitted_begin->reused_prompt_tokens) {
             throw std::logic_error("runtime Begin summary differs from committed admission");
         }
         const std::uint32_t lane = request->lane->value;
@@ -1535,42 +1512,10 @@ private:
             throw std::logic_error("prefill request has no sequence handle");
         }
         setup.finish();
-        const auto step_started = Clock::now();
         ProgramCallScope program_call(*this);
         auto progress =
             instance_.program->advance_prefill(*request->sequence, &program_call.failed_timing());
         program_call.finish(progress.timing);
-        // Slow-step forensics: the boundary-stall watchdog can only name
-        // `prefill_step`, and 37/39 historical stalls sat exactly there with
-        // host accounting reading 0 us (a single blocking call: a stalled
-        // D2H/disk/queue wait, not CPU work). Split the step's wall time by
-        // the Program's own timing (submit_host / device_wait / post_host) so
-        // the next occurrence names the sub-phase. Only slow steps log.
-        {
-            static const std::int64_t slow_ns = [] {
-                const char* s = std::getenv("NINFER_SLOW_STEP_MS");
-                const long v = s != nullptr ? std::atol(s) : 0;
-                return (v > 0 ? v : 1000) * 1'000'000LL;
-            }();
-            const auto wall_ns = elapsed_ns(step_started, Clock::now());
-            if (static_cast<std::int64_t>(wall_ns) >= slow_ns) {
-                static std::atomic<std::int64_t> last_log_ns{0};
-                const std::int64_t now_ns =
-                    Clock::now().time_since_epoch().count();
-                std::int64_t prev = last_log_ns.load(std::memory_order_relaxed);
-                if (now_ns - prev >= 2'000'000'000LL &&
-                    last_log_ns.compare_exchange_strong(prev, now_ns)) {
-                    disk_kv_logf('W', "engine-loop",
-                                 "slow prefill step | lane=%u wall_ms=%lld submit_host_ms=%lld "
-                                 "device_wait_ms=%lld post_host_ms=%lld complete=%d",
-                                 lane, static_cast<long long>(wall_ns / 1'000'000LL),
-                                 static_cast<long long>(progress.timing.submit_host_ns / 1'000'000ULL),
-                                 static_cast<long long>(progress.timing.device_wait_ns / 1'000'000ULL),
-                                 static_cast<long long>(progress.timing.post_host_ns / 1'000'000ULL),
-                                 static_cast<int>(progress.complete));
-                }
-            }
-        }
         prefill_ran_since_resume_ = true;
         resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
         publish_runtime_stats();
@@ -1625,7 +1570,7 @@ private:
     // also requires a free lane (otherwise no admission could use the window) and more than
     // one full chunk of remaining work (otherwise the prefill is about to finish anyway).
     void maybe_pause_prefill_for_admission() {
-        if (prefill_yield_max_ms_ == 0 || !paused_prefill_lanes_.empty() ||
+        if (prefill_yield_max_ms_ == 0 || paused_prefill_lane_.has_value() ||
             !prefill_ran_since_resume_) {
             return;
         }
@@ -1657,7 +1602,7 @@ private:
                 : request->prompt_summary.prompt_tokens;
         if (remaining <= prefill_chunk_) { return; }
         scheduler_.clear_prefill_lane(*lane);
-        paused_prefill_lanes_.push_back(*lane);
+        paused_prefill_lane_     = *lane;
         prefill_pause_deadline_  = Clock::now() + std::chrono::milliseconds(prefill_yield_max_ms_);
         yielded_pending_head_    = head_id;
         prefill_ran_since_resume_ = false;
@@ -1670,46 +1615,29 @@ private:
         std::fflush(stderr);
     }
 
-    // Returns the pipe to a parked prefill when the yield window ends: the pause
-    // deadline elapsed, the wave drained, or the parked request became invalid
-    // (cancelled mid-pause). An owned pipe (the wave's short prefill is running)
-    // simply waits.
-    //
-    // Parked lanes live in a FIFO, not a single slot: an adoption preempt while
-    // another prefill is parked used to OVERWRITE parked_prefill_lane_, silently
-    // stranding the earlier park (its staged prefill stayed alive on a lane with
-    // no pipe, no deadline, and no resume path — the request sat "running" with
-    // zero token progress until the client disconnected or the running-lane
-    // sentinel exit(75)'d the engine; observed 2026-11-11: req#881/#884 parked
-    // 3m with output 0 by an adoption burst, req#903 stranded the same way into
-    // a 185s wedge + exit). Adoption chains now park each preempted owner.
+    // Returns the pipe to a paused prefill when the yield window ends: the pause deadline
+    // elapsed, the wave drained, or the paused request became invalid (cancelled mid-pause).
+    // An owned pipe (the wave's short prefill is running) simply waits.
     void resume_paused_prefill() {
-        if (paused_prefill_lanes_.empty()) { return; }
-        // Drop dead parks eagerly, before the wave checks: their terminal
-        // settle owns the slot and nothing will ever resume them.
-        while (!paused_prefill_lanes_.empty()) {
-            const std::uint32_t lane = paused_prefill_lanes_.front();
-            const Request* request =
-                lane < max_concurrency_ ? slots_[lane].get() : nullptr;
-            if (request != nullptr && request->is_prefilling()) { break; }
-            paused_prefill_lanes_.pop_front();
-        }
-        if (paused_prefill_lanes_.empty()) {
+        if (!paused_prefill_lane_) { return; }
+        const std::uint32_t lane = *paused_prefill_lane_;
+        const Request* request =
+            lane < max_concurrency_ ? slots_[lane].get() : nullptr;
+        if (request == nullptr || !request->is_prefilling()) {
+            // Cancelled or failed while paused; its terminal settle owns the slot.
+            paused_prefill_lane_.reset();
             prefill_yield_paused_.store(false, std::memory_order_release);
             return;
         }
-        const std::uint32_t lane = paused_prefill_lanes_.front();
-        if (slots_[lane]->capture_pending) { return; }
+        if (request->capture_pending) { return; }
         const bool deadline_hit = Clock::now() >= prefill_pause_deadline_;
         const bool wave_drained = !has_pending_requests();
         if (wave_drained) { yielded_pending_head_.reset(); }
         if (!deadline_hit && !wave_drained) { return; }
         if (scheduler_.prefill_lane().has_value()) { return; }
-        paused_prefill_lanes_.pop_front();
         scheduler_.set_prefill_lane(lane);
-        if (paused_prefill_lanes_.empty()) {
-            prefill_yield_paused_.store(false, std::memory_order_release);
-        }
+        paused_prefill_lane_.reset();
+        prefill_yield_paused_.store(false, std::memory_order_release);
         std::fprintf(stderr, "[engine] prefill resume | lane=%u %s\n", lane,
                      deadline_hit ? "deadline" : "wave-drained");
         std::fflush(stderr);
@@ -1726,7 +1654,7 @@ private:
             *owner < max_concurrency_ ? slots_[*owner].get() : nullptr;
         if (owner_request == nullptr || !owner_request->is_prefilling()) { return; }
         scheduler_.clear_prefill_lane(*owner);
-        paused_prefill_lanes_.push_back(*owner);
+        paused_prefill_lane_      = *owner;
         prefill_pause_deadline_   = Clock::now() + std::chrono::milliseconds(prefill_yield_max_ms_);
         prefill_ran_since_resume_ = false;
         ++prefill_yield_count_;
@@ -1779,9 +1707,19 @@ private:
         return AdmissionProgress::ControlProgress;
     }
 
+    [[nodiscard]] std::uint32_t decode_ready_count() const noexcept {
+        std::uint32_t count = 0;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane] != nullptr && slots_[lane]->is_decode_ready()) { ++count; }
+        }
+        return count;
+    }
+
     // Read-only admission preparation: while a context transaction holds the
-    // admission gate, prepare the pending head's base plan. The disk probe
-    // runs when the request can be admitted, using the current cache index.
+    // admission gate, pre-run the pending head's base plan and L3 restore probe
+    // so the boundary after the transaction's terminal state can admit it
+    // without paying planning latency. Strictly read-only (no Choice, no
+    // reserve, no scheduler state); failures degrade to the normal path.
     void prime_admission_preparation() {
         if (!resources_.context_transaction_kind()) { return; }
         const FifoSnapshot queued = pending_snapshot();
@@ -1792,6 +1730,7 @@ private:
         primed_head_id_ = head->id;
         try {
             ensure_base_plan(head);
+            instance_.program->prime_disk_probe(*head->base_plan);
         } catch (...) {
             (void)remove_pending_error(head, std::current_exception());
             primed_head_id_.reset();
@@ -1799,7 +1738,7 @@ private:
     }
 
     [[nodiscard]] AdmissionProgress
-    progress_context_transaction(bool yield_requested) {
+    progress_context_transaction(bool yield_requested, std::uint32_t decode_ready = 0) {
         const std::optional<ContextTransactionKind> kind = resources_.context_transaction_kind();
         if (kind.has_value() != instance_.program->has_context_transaction()) {
             throw std::logic_error("Engine and Program disagree on context-transaction ownership");
@@ -1853,7 +1792,7 @@ private:
         }
 
         auto outcome =
-            resources_.progress_context_transaction(*instance_.program, cancellation);
+            resources_.progress_context_transaction(*instance_.program, cancellation, decode_ready);
         return std::visit(
             [&](auto&& terminal) -> AdmissionProgress {
                 using Outcome = std::decay_t<decltype(terminal)>;
@@ -1913,12 +1852,13 @@ private:
                     auto activation = std::move(*terminal.activation);
                     terminal.activation.reset();
                     const SequenceHandle sequence = activation.sequence();
-                    const BeginSummary begin = activation.begin();
                     resources_.adopt(*instance_.program, std::move(activation));
                     request->sequence.emplace(sequence);
                     request->budget.emplace(std::move(control.budget));
                     request->lane.emplace(control.destination);
                     request->remaining_service_work      = control.summary.service_work_quanta;
+                    request->backfill_epoch              = control.protection_epoch;
+                    request->backfill_class              = control.backfill_class;
                     request->materialization_diagnostics = terminal.diagnostics;
                     request->model_state                 = EngineRequestState::Prefill;
                     request->host_timing.queue_wait_ns =
@@ -1931,22 +1871,15 @@ private:
                                      static_cast<unsigned long long>(request->id), lane,
                                      request->prompt_summary.prompt_tokens);
                     }
-                    control.summary.reusable_prompt_tokens = begin.reused_prompt_tokens;
                     record_prefix_selection(control.summary);
-                    publish_generation_start(request, begin);
                     for (auto& record : materializing_) {
                         if (record && record->destination.value == lane) {
                             record.reset();
                             break;
                         }
                     }
-                    if (prefill_yield_max_ms_ == 0 && scheduler_.prefill_lane()) {
-                        paused_prefill_lanes_.push_back(lane);
-                        prefill_pause_deadline_ = Clock::now();
-                    } else {
-                        yield_pipe_for_adoption(lane);
-                        scheduler_.set_prefill_lane(lane);
-                    }
+                    yield_pipe_for_adoption(lane);
+                    scheduler_.set_prefill_lane(lane);
                     request_admission_check();
                     publish_runtime_stats();
                     return AdmissionProgress::ControlProgress;
@@ -2017,6 +1950,8 @@ private:
             .destination      = destination,
             .budget           = std::move(prepared_budget),
             .summary          = summary,
+            .backfill_class   = grant.backfill_class(),
+            .protection_epoch = grant.protection_epoch(),
             .started          = Clock::now(),
         };
 
@@ -2045,8 +1980,6 @@ private:
         if (slots_[lane] != nullptr || materializing_[mslot].has_value()) {
             throw std::logic_error("reserved materialization destination is not empty");
         }
-        request->backfill_epoch = grant.protection_epoch();
-        request->backfill_class = grant.backfill_class();
         request->model_state = EngineRequestState::Materializing;
         materializing_[mslot].emplace(std::move(control));
         if (const char* tfp = std::getenv("NINFER_TOKEN_FP"); tfp != nullptr && tfp[0] != '\0') {
@@ -2055,7 +1988,22 @@ private:
                          request->prompt_summary.prompt_tokens);
         }
         scheduler_.commit_admission(std::move(grant));
+        publish_generation_start(
+            request, BeginSummary{.prompt_tokens        = summary.prompt_tokens,
+                                  .reused_prompt_tokens = summary.reusable_prompt_tokens,
+                                  .prefix_reuse_path    = summary.prefix_reuse_path});
+
         publish_runtime_stats();
+        // Do NOT advance the transaction here. This call used to end with
+        // progress_context_transaction(false), which ran the restore's first
+        // visit INLINE - including the idle spin budget (4s) and
+        // prepare_sequence - so one admission blocked 4-15s (measured
+        // [admit] SLOW total=15.4s with every accounted callee at 0.23s)
+        // while the pending queue serialised behind it and heads expired
+        // into 503s against an IDLE engine (observed: running 0, request
+        // queued 30s, host 831%). The worker boundary's own loop advances
+        // every open transaction each round; admission just registers and
+        // returns.
         return AdmissionProgress::ControlProgress;
     }
 
@@ -2139,7 +2087,8 @@ private:
             break;
         }
         if (materialization_waiters_.empty() ||
-            !instance_.program->pressure_planning_startable()) {
+            (materializing_[0].has_value() && materializing_[1].has_value()) ||
+            instance_.program->has_context_transaction()) {
             return;
         }
         const std::shared_ptr<Request> request = materialization_waiters_.front();
@@ -2268,22 +2217,33 @@ private:
                                              std::move(grant));
             }
 
-            const CommittedAdmissionSet committed =
-                scheduler_.committed_admission_set(slots_, materializing_, max_concurrency_);
-            if (committed.size == 0 ||
-                !scheduler_.protect_blocked_head(head->id, committed.span(),
-                                                instance_.program->resource_revision())) {
+            const ActiveAdmissionSet active =
+                scheduler_.active_admission_set(slots_, max_concurrency_);
+            if (active.size == 0) {
+                throw std::logic_error("isolated-feasible request is blocked in an idle Engine");
+            }
+            if (!scheduler_.protect_blocked_head(head->id, active.span(),
+                                                 instance_.program->resource_revision())) {
                 return control_progress ? AdmissionProgress::ControlProgress
                                         : AdmissionProgress::None;
             }
-            const std::uint64_t protection_epoch = scheduler_.protection_epoch().value();
-            std::array<LaneId, kMaximumConcurrency> persistent_borrowers{};
+            const std::optional<std::uint64_t> protection_epoch = scheduler_.protection_epoch();
+            if (!protection_epoch) {
+                throw std::logic_error("blocked FIFO head has no protection epoch");
+            }
+
+            std::array<SequenceHandle, kMaximumConcurrency> persistent_borrowers{};
             std::size_t persistent_borrower_count = 0;
-            for (const CommittedAdmissionSnapshot& request : committed.span()) {
-                if (request.backfill_class == BackfillClass::Persistent &&
-                    request.backfill_epoch == protection_epoch) {
-                    persistent_borrowers[persistent_borrower_count++] = request.lane;
+            for (const auto& active_request : slots_) {
+                if (active_request == nullptr ||
+                    active_request->backfill_class != BackfillClass::Persistent ||
+                    active_request->backfill_epoch != *protection_epoch) {
+                    continue;
                 }
+                if (!active_request->sequence) {
+                    throw std::logic_error("persistent borrower has no sequence reservation");
+                }
+                persistent_borrowers[persistent_borrower_count++] = *active_request->sequence;
             }
 
             for (const std::shared_ptr<Request>& candidate : queued.backfill_candidates()) {
@@ -2340,7 +2300,7 @@ private:
                 const auto t_pv = Clock::now();
                 const auto proof = resources_.prove_persistent_backfill(
                     *instance_.program, *head->base_plan, *candidate_inspection->choice,
-                    std::span<const LaneId>(persistent_borrowers.data(),
+                    std::span<const SequenceHandle>(persistent_borrowers.data(),
                                                     persistent_borrower_count));
                 ns_prove += static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t_pv).count());
@@ -2348,7 +2308,7 @@ private:
                 const RequestPlanSummary& candidate_plan = candidate_inspection->choice->summary();
                 auto grant =
                     scheduler_.qualify_backfill(candidate->id, candidate_plan.service_work_quanta,
-                                                committed.span(), proof->resource_revision());
+                                                active.span(), proof->resource_revision());
                 if (grant) {
                     return admit_planned_request(candidate, std::move(*candidate_inspection->choice),
                                                  std::move(*grant));
@@ -2362,50 +2322,11 @@ private:
                           const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange decode_range(nvtx::Name::Decode, nvtx::Category::Decode,
                                        static_cast<std::uint64_t>(membership.size));
-        const auto round_started = Clock::now();
         ProgramCallScope program_call(*this);
-        // Sub-stage marks: the stage reported by the boundary watchdog used to
-        // be a bare `decode_round`, which cannot say whether the Program call
-        // or the commit/settlement blocked. Separate them so the heartbeat's
-        // `stage=` names the half.
-        boundary_mark("decode_program");
         auto pending = instance_.program->decode(
             membership.sequence_span(), membership.budget_span(), &program_call.failed_timing());
         program_call.finish(pending.execution_timing());
-        boundary_mark("decode_commit");
-        const ExecutionTiming round_timing = pending.execution_timing();
-        const auto commit_started = Clock::now();
         commit_pending(std::move(pending), membership.lane_span(), true, cancelled_at_unit_start);
-        boundary_mark("decode_done");
-        // Slow-round forensics: split Program decode from commit/settlement —
-        // a stalled round must say which half blocked, and the Program's own
-        // timing separates host submit from device wait.
-        {
-            static const std::int64_t slow_ns = [] {
-                const char* s = std::getenv("NINFER_SLOW_STEP_MS");
-                const long v = s != nullptr ? std::atol(s) : 0;
-                return (v > 0 ? v : 1000) * 1'000'000LL;
-            }();
-            const auto wall_ns = elapsed_ns(round_started, Clock::now());
-            const auto commit_ns = elapsed_ns(commit_started, Clock::now());
-            if (static_cast<std::int64_t>(wall_ns) >= slow_ns) {
-                static std::atomic<std::int64_t> last_log_ns{0};
-                const std::int64_t now_ns = Clock::now().time_since_epoch().count();
-                std::int64_t prev = last_log_ns.load(std::memory_order_relaxed);
-                if (now_ns - prev >= 2'000'000'000LL &&
-                    last_log_ns.compare_exchange_strong(prev, now_ns)) {
-                    disk_kv_logf('W', "engine-loop",
-                                 "slow decode round | lanes=%zu wall_ms=%lld commit_ms=%lld "
-                                 "submit_host_ms=%lld device_wait_ms=%lld post_host_ms=%lld",
-                                 membership.size,
-                                 static_cast<long long>(wall_ns / 1'000'000LL),
-                                 static_cast<long long>(commit_ns / 1'000'000LL),
-                                 static_cast<long long>(round_timing.submit_host_ns / 1'000'000ULL),
-                                 static_cast<long long>(round_timing.device_wait_ns / 1'000'000ULL),
-                                 static_cast<long long>(round_timing.post_host_ns / 1'000'000ULL));
-                }
-            }
-        }
         publish_runtime_stats();
     }
 
@@ -2513,7 +2434,7 @@ private:
             pending.swap(pending_);
         }
         scheduler_.reset();
-        paused_prefill_lanes_.clear();
+        paused_prefill_lane_.reset();
         yielded_pending_head_.reset();
         prefill_ran_since_resume_ = true;
         prefill_yield_paused_.store(false, std::memory_order_release);
@@ -2584,18 +2505,7 @@ private:
                             queue_cv_.wait_for(lock, std::chrono::milliseconds(1),
                                                [&] { return stopping_ || !pending_.empty(); });
                         } else {
-                            // BOUNDED: background L3 work (proactive chain spills,
-                            // seam anchor writes, index flushes) advances ONLY on
-                            // boundary cycles and never notifies this CV — an
-                            // unbounded park froze the whole background pipeline
-                            // until the next external request arrived (observed
-                            // 2026-11-14 native: 41s of total log silence between
-                            // a materialize reserve and its seed begin, ended
-                            // exactly when the next request landed). 25ms polling
-                            // costs a µs-scale boundary pass per tick; submissions
-                            // still wake the wait instantly.
-                            queue_cv_.wait_for(lock, std::chrono::milliseconds(25),
-                                               [&] { return stopping_ || !pending_.empty(); });
+                            queue_cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
                         }
                     }
                 }
@@ -2632,7 +2542,7 @@ private:
                 HostPhaseMeasurement boundary = begin_host_phase();
                 const bool have_pending       = expire_pending_requests();
                 boundary_mark("expire_pending");
-                (void)progress_context_transaction(have_pending);
+                (void)progress_context_transaction(have_pending, decode_ready_count());
                 boundary_mark("promote_waiters");
                 promote_materialization_waiters();
                 boundary_mark("prime_admission");
@@ -2658,7 +2568,7 @@ private:
                     admission_check_pending_.load(std::memory_order_acquire);
                 const bool gate_open = scheduler_.should_attempt_admission(
                     have_pending, admission_check_pending, !membership.empty(),
-                    previous_unit_was_decode, !instance_.program->pressure_planning_startable(),
+                    previous_unit_was_decode, instance_.program->has_context_transaction(),
                     prefill_yield_max_ms_ != 0);
                 // When the ONLY blocker is the open context transaction, rescue the
                 // FIFO head into the waiter slot: its queue deadline stops running,
@@ -2788,14 +2698,12 @@ private:
     AdmissionOrder admission_order_         = AdmissionOrder::Fifo;
     std::uint32_t prefill_yield_max_ms_     = 0;
     std::uint32_t prefill_chunk_            = 1024;
-    // Prefill yield state (worker loop thread only except the published atomic): the lanes
-    // whose staged prefills are deliberately parked at chunk boundaries (FIFO — adoption
-    // bursts park several; a single slot here used to strand every park but the last),
-    // the pause deadline (re-armed per park; expiry starts draining the FIFO one pipe per
-    // boundary), the pending-queue head the current yield already served (one yield window
-    // per head so the owner keeps progress between waves), and the hysteresis flag
-    // requiring one chunk to run after a resume before another pause may start.
-    std::deque<std::uint32_t> paused_prefill_lanes_;
+    // Prefill yield state (worker loop thread only except the published atomic): the lane
+    // whose staged prefill is deliberately parked at a chunk boundary, its pause deadline,
+    // the pending-queue head the current yield already served (one yield window per head so
+    // the owner keeps progress between waves), and the hysteresis flag requiring one chunk
+    // to run after a resume before another pause may start.
+    std::optional<std::uint32_t> paused_prefill_lane_;
     Clock::time_point prefill_pause_deadline_{};
     std::optional<std::uint64_t> yielded_pending_head_;
     bool prefill_ran_since_resume_ = true;
@@ -2854,8 +2762,6 @@ private:
     bool stopping_ = false;
     bool failed_   = false;
     std::thread worker_;
-    std::thread watchdog_;
-    std::atomic<bool> watchdog_stop_{false};
 };
 
 } // namespace ninfer::runtime

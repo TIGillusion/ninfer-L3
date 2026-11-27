@@ -1,23 +1,19 @@
-#ifdef _WIN32
-
 #include "product/logging/nonblocking_stderr.h"
-
-namespace ninfer::product {
-
-bool install_nonblocking_stderr() { return true; }
-
-} // namespace ninfer::product
-
-#else // POSIX: pipe-swap implementation
 
 #include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
+
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <thread>
+
+namespace ninfer::product {
+namespace {
+
+std::atomic<bool> g_installed{false};
 
 void drain_loop(int pipe_fd, int real_fd) {
     std::array<std::byte, 8192> buffer{};
@@ -92,5 +88,3 @@ bool install_nonblocking_stderr() {
 }
 
 } // namespace ninfer::product
-
-#endif // _WIN32

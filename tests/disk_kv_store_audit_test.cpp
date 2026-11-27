@@ -86,7 +86,7 @@ static void retry_flush(const std::string& p) {
 static void free_pool_refill(const std::string& p) {
     DiskKVStore s(options(p,128));
     for(unsigned n=0;n<128;++n) REQUIRE(s.upsert_page(id(n),page(n)));   // exactly full
-    std::vector<DiskKVStore::EvictedPage> evicted;
+    std::vector<std::uint32_t> evicted;
     REQUIRE(s.upsert_page(id(200),page(200),&evicted));                  // hits the empty pool
     REQUIRE(evicted.size()==16);                                         // one pass: refill to 16, pop 1
     REQUIRE(s.live_slots()==128+1-evicted.size());
@@ -105,7 +105,7 @@ static void free_pool_disabled(const std::string& p) {
     REQUIRE(setenv("NINFER_L3_FREE_POOL_PCT","0",1)==0);
     DiskKVStore s(options(p,8));
     for(unsigned n=0;n<8;++n) REQUIRE(s.upsert_page(id(n),page(n)));
-    std::vector<DiskKVStore::EvictedPage> evicted;
+    std::vector<std::uint32_t> evicted;
     for(unsigned n=8;n<11;++n) REQUIRE(s.upsert_page(id(n),page(n),&evicted));
     REQUIRE(evicted.size()==3);
     REQUIRE(s.live_slots()==8);

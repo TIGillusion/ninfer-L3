@@ -33,7 +33,7 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
   set(CMAKE_JOB_POOL_LINK cuda_link)
 endif()
 
-if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0 AND NOT NINFER_WINDOWS_PORT)
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
   message(FATAL_ERROR
     "NInfer requires CUDA 13.1 or newer; found CUDA compiler "
     "${CMAKE_CUDA_COMPILER_VERSION}")
@@ -42,9 +42,6 @@ endif()
 set(NINFER_BUILD_MEDIA_ACQUIRE OFF)
 if(NINFER_BUILD_APPS OR BUILD_TESTING)
   set(NINFER_BUILD_MEDIA_ACQUIRE ON)
-endif()
-if(NINFER_WINDOWS_PORT)
-  set(NINFER_BUILD_MEDIA_ACQUIRE OFF)   # curl-free bring-up; URL media inputs unavailable
 endif()
 
 set(NINFER_BUILD_PROMPT_INPUT OFF)
@@ -57,42 +54,12 @@ if(NINFER_BUILD_APPS OR BUILD_TESTING)
   set(NINFER_BUILD_SERVE ON)
 endif()
 
-if(MSVC)
-  # windows.h min/max macros poison std::numeric_limits<>::max() everywhere;
-  # /utf-8 makes MSVC read the UTF-8 Chinese literals correctly (C4819).
-  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
-  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
-endif()
-
 find_package(CUDAToolkit REQUIRED)
-option(NINFER_WINDOWS_PORT "Native Windows bring-up: conda-toolchain FFmpeg+curl media, no pkgconfig" OFF)
-if(NINFER_WINDOWS_PORT)
-  # Native Windows: the real media decode/acquire build against the conda
-  # toolchain's FFmpeg runtime (avcodec-60/avformat-60/avutil-58/swscale-7/
-  # swresample-4) and libcurl dev package. MSVC import libs are generated from
-  # the shipped .def files; DLLs resolve at load from Library/bin on PATH.
-  set(NINFER_WIN_MEDIA_ROOT "E:/miniconda/Library" CACHE PATH
-      "conda Library root providing FFmpeg + libcurl headers, import libs, DLLs")
-  add_library(PkgConfig::FFMPEG INTERFACE IMPORTED)
-  target_include_directories(PkgConfig::FFMPEG INTERFACE "${NINFER_WIN_MEDIA_ROOT}/include")
-  set_property(TARGET PkgConfig::FFMPEG PROPERTY INTERFACE_LINK_LIBRARIES
-    "${NINFER_WIN_MEDIA_ROOT}/lib/avformat.lib"
-    "${NINFER_WIN_MEDIA_ROOT}/lib/avcodec.lib"
-    "${NINFER_WIN_MEDIA_ROOT}/lib/avutil.lib"
-    "${NINFER_WIN_MEDIA_ROOT}/lib/swscale.lib"
-    "${NINFER_WIN_MEDIA_ROOT}/lib/swresample.lib")
-  add_library(PkgConfig::LIBCURL INTERFACE IMPORTED)
-  target_include_directories(PkgConfig::LIBCURL INTERFACE "${NINFER_WIN_MEDIA_ROOT}/include")
-  set_property(TARGET PkgConfig::LIBCURL PROPERTY INTERFACE_LINK_LIBRARIES
-    "${NINFER_WIN_MEDIA_ROOT}/lib/libcurl.lib")
-  message(STATUS "NInfer Windows port: media decode/acquire real (conda ffmpeg+curl)")
-else()
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
-    libavformat>=58 libavcodec>=58 libavutil>=56 libswscale>=5)
-  if(NINFER_BUILD_MEDIA_ACQUIRE)
-    pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET libcurl>=7.81)
-  endif()
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
+  libavformat>=58 libavcodec>=58 libavutil>=56 libswscale>=5)
+if(NINFER_BUILD_MEDIA_ACQUIRE)
+  pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET libcurl>=7.81)
 endif()
 find_package(Threads REQUIRED)
 

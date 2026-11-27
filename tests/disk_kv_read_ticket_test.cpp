@@ -35,20 +35,13 @@ int main(){
  }
  assert(decode>10 && expired && cancelled); finish(pending,DiskReadResult::Success); assert(src==dst);
  // Corruption classes are distinct. Restore does not delete even a bad entry;
- // Corruption classes are distinct, and a data-level corrupt row is DROPPED
- // at its failed read (self-heal, 2026-11-21 production incident): the probe
- // walks indexed rows and the spill skips identities contains() reports as
- // restorable, so keeping an unreadable row alive wedged its whole chain into
- // an every-round full recompute. Reads validate the RAM slot_ids_ mapping
- // (the read path never touches the mmap header), so corruption is poked
- // there. After the drop the re-spill restores the identity and reads clean.
+ // invalidation must be conditional under the store lock (avoid a repair race).
  b.wait_idle(); auto& s=*b.families_[0].store;
- auto slot=s.index_.at(id);
- {std::lock_guard lock(s.mu_); s.slot_ids_.at(slot).crc^=1;}
- finish(submit(id,DiskKVKind::MainKV,dst),DiskReadResult::BadCRC);
- assert(!b.contains(id,DiskKVKind::MainKV));
- assert(test_spill_wait(b,id,DiskKVKind::MainKV,src,std::chrono::milliseconds(30000)));
- finish(submit(id,DiskKVKind::MainKV,dst),DiskReadResult::Success); assert(src==dst);
+ auto slot=s.index_.at(id); auto* hdr=s.slot_hdr(slot);
+ auto magic=hdr->magic;hdr->magic=0;finish(submit(id,DiskKVKind::MainKV,dst),DiskReadResult::BadHeader);hdr->magic=magic;
+ hdr->lo++;finish(submit(id,DiskKVKind::MainKV,dst),DiskReadResult::BadIdentity);hdr->lo--;
+ hdr->crc^=1;finish(submit(id,DiskKVKind::MainKV,dst),DiskReadResult::BadCRC);hdr->crc^=1;
+ assert(b.contains(id,DiskKVKind::MainKV));finish(submit(id,DiskKVKind::MainKV,dst),DiskReadResult::Success);
  // Queue saturation accepts exactly the read budget, never overwrites scratch.
  // Reads have their own admission bound (kReadBudget) that write backlog cannot
  // eat into; the total queue cap stays separate.

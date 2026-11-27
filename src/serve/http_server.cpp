@@ -338,7 +338,6 @@ void HttpServer::run_stats_reporter() {
         // minutes of zero progress means the boundary is blocked - recover
         // fast and let the L3 tier re-warm instead of hanging the fleet.
     Clock::time_point materializing_since{};
-    std::uint64_t materializing_progress_tokens = 0;
     Clock::time_point running_idle_since{};
     std::uint64_t previous_progress_tokens =
         previous.computed_prefill_tokens + previous.committed_decode_tokens;
@@ -381,27 +380,13 @@ void HttpServer::run_stats_reporter() {
             if (current.materializing_requests != 0) {
                 if (materializing_since.time_since_epoch().count() == 0) {
                     materializing_since = now;
-                    materializing_progress_tokens = progress_tokens;
-                } else if (progress_tokens != materializing_progress_tokens) {
-                    // Any engine-wide progress (a decode commit anywhere, a
-                    // prefill chunk of the materialization itself) proves the
-                    // process is alive: a heavy backlog must NEVER read as a
-                    // wedge (observed 2026-11-12 09:50: 156 queued requests,
-                    // restores completing in 877ms, decode committing tokens
-                    // - while the old state-only criterion killed the healthy,
-                    // fully loaded engine after 300s of "materializing 1").
-                    // Only total stagnation of every progress counter for the
-                    // whole window (the true dead-disk wedge of 06:11) exits.
-                    materializing_since = now;
-                    materializing_progress_tokens = progress_tokens;
                 } else if (now - materializing_since >=
                            std::chrono::milliseconds(materializing_stall_ms)) {
                     disk_kv_logf('E', "l3-stall",
-                                 "materialization wedged | elapsed_ms=%lld frozen_progress_tokens=%llu "
-                                 "running=%u waiting=%u materializing=%u capture_pending=%u | exit for restart",
+                                 "materialization wedged | elapsed_ms=%lld running=%u waiting=%u "
+                                 "materializing=%u capture_pending=%u | exit for restart",
                                  static_cast<long long>(std::chrono::duration_cast<
                                      std::chrono::milliseconds>(now - materializing_since).count()),
-                                 static_cast<unsigned long long>(materializing_progress_tokens),
                                  current.running_requests, current.waiting_requests,
                                  current.materializing_requests, current.capture_pending_requests);
                     fflush(stderr);

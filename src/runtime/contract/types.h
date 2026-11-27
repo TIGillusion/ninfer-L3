@@ -250,39 +250,6 @@ struct PrefillWork {
     result.tokens                       = suffix_tokens;
     result.vision_items                 = vision_items;
     result.vision_patches               = vision_patches;
-#ifdef _MSC_VER
-    // MSVC has no __int128: exact 128-bit products via _umul128 with 64-bit
-    // saturation. Identical semantics to the unsigned __int128 path below.
-    const auto mul_sat64 = [](std::uint64_t a, std::uint64_t b,
-                              std::uint64_t* high) -> std::uint64_t {
-        std::uint64_t hi = 0;
-        const std::uint64_t lo = ::_umul128(a, b, &hi);
-        *high = hi;
-        return lo;
-    };
-    std::uint64_t lin_hi = 0, lin_lo = 0;
-    lin_lo = mul_sat64(prefix_tokens, suffix_tokens, &lin_hi);
-    // triangular = suffix*(suffix+1)/2: one factor is even, so halve first.
-    const std::uint64_t even = suffix_tokens % 2 == 0 ? suffix_tokens : suffix_tokens + 1U;
-    const std::uint64_t odd  = suffix_tokens % 2 == 0 ? suffix_tokens + 1U : suffix_tokens;
-    std::uint64_t tri_hi = 0, tri_lo = 0;
-    tri_lo = mul_sat64(even / 2U, odd, &tri_hi);
-    // attention = linear + triangular, saturating at 2^64-1.
-    std::uint64_t attention = lin_lo + tri_lo;
-    std::uint64_t carry = attention < lin_lo ? 1U : 0U;
-    const bool overflow = lin_hi != 0 || tri_hi != 0 ||
-                          carry != 0 || attention < lin_lo;
-    if (overflow || attention < std::numeric_limits<std::uint64_t>::max() - 0) {
-        if (lin_hi != 0 || tri_hi != 0) { attention = std::numeric_limits<std::uint64_t>::max(); }
-        else if (carry != 0 && attention == std::numeric_limits<std::uint64_t>::max()) {
-            attention = std::numeric_limits<std::uint64_t>::max();
-        }
-    }
-    if (lin_hi != 0 || tri_hi != 0 || carry != 0) {
-        attention = std::numeric_limits<std::uint64_t>::max();
-    }
-    result.attention_pairs = attention;
-#else
     const unsigned __int128 suffix      = suffix_tokens;
     const unsigned __int128 linear      = static_cast<unsigned __int128>(prefix_tokens) * suffix;
     const unsigned __int128 triangular  = suffix * (suffix + 1U) / 2U;
@@ -292,7 +259,6 @@ struct PrefillWork {
     result.attention_pairs = attention > std::numeric_limits<std::uint64_t>::max()
                                  ? std::numeric_limits<std::uint64_t>::max()
                                  : static_cast<std::uint64_t>(attention);
-#endif
     return result;
 }
 
@@ -461,12 +427,6 @@ enum class PrivateSourceMode : std::uint8_t {
     ConsumeToActive,
 };
 
-enum class MaterializationSourceDisposition : std::uint8_t {
-    Retained,
-    Consumed,
-    Released,
-};
-
 enum class VictimDisposition : std::uint8_t {
     Retained,
     Evicted,
@@ -521,9 +481,6 @@ struct MaterializationMachineWork {
     CoalescedTransferWork optimistic_candidate_transfers;
     PrefillWork remaining_prefill_work;
     std::uint32_t reused_prompt_tokens = 0;
-    // Total L3 disk bytes to restore for a disk-seeded Root plan (MainKV +
-    // BackendKV + StateImage). Zero for all RAM/Device candidates and cold Root.
-    std::uint64_t disk_restore_bytes   = 0;
 
     [[nodiscard]] friend constexpr bool
     operator==(const MaterializationMachineWork&,

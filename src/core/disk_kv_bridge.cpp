@@ -2,13 +2,8 @@
 
 #include "core/disk_kv_log.h"
 
-#ifdef _WIN32
-#include "core/posix_shim.h"
-#include <io.h>
-#else
 #include <fcntl.h>
 #include <unistd.h>
-#endif
 
 #include <algorithm>
 #include <array>
@@ -92,10 +87,8 @@ DiskKVBridge::DiskKVBridge(Options opts) : opts_(std::move(opts)) {
     // the state family to ~37% (~165 slots) without touching main/backend, whose
     // budgets — and therefore on-disk geometries — stay byte-identical.
     const std::uint32_t main_denom    = 100U;
-    const std::size_t main_budget = opts_.main_budget_override != 0
-        ? opts_.main_budget_override
-        : family_budget(total, opts_.main_page_stride, main_share, main_denom);
-    make_family(DiskKVKind::MainKV, opts_.main_page_stride, main_budget);
+    make_family(DiskKVKind::MainKV, opts_.main_page_stride,
+                family_budget(total, opts_.main_page_stride, main_share, main_denom));
     make_family(DiskKVKind::BackendKV, opts_.backend_page_stride,
                 family_budget(total, opts_.backend_page_stride, backend_share, 100U));
     // State images are large single blobs (~146 MiB each for the 48-layer GDN
@@ -208,19 +201,14 @@ void DiskKVBridge::wait_idle() {
                 last_warn = std::chrono::steady_clock::now();
                 disk_kv_logf('W', "l3-bridge",
                              "wait_idle stuck | queued_reads=%zu in_flight_reads=%zu "
-                             "in_flight=%zu queued=%zu/%zu seed_q=%zu",
-                             queued_reads_, in_flight_reads_, in_flight_,
+                             "in_flight=%zu promise_wait=%zu queued=%zu/%zu seed_q=%zu",
+                             queued_reads_, in_flight_reads_, in_flight_, promise_wait_reads_,
                              queue_.size(), priority_queue_.size(), seed_queue_.size());
             }
             return settled;
         });
     }
     // Worker keeps in_flight nonzero through its idle flush.
-}
-
-void DiskKVBridge::wait_for_read(const ReadTicket& ticket, std::chrono::milliseconds timeout) {
-    std::unique_lock lock(qmu_);
-    qcv_.wait_for(lock, timeout, [&] { return poll(ticket) != DiskReadResult::Pending; });
 }
 
 namespace {
@@ -251,10 +239,25 @@ void DiskKVBridge::worker_loop(bool read_worker) {
                 queued_reads_ -= (queued_reads_ > 0 ? 1U : 0U);
                 in_flight_reads_ += 1;
             } else {
-                // Maintenance workers never contend with the restore queue
-                // while waiting for writes or probes.
+                // Write workers drain maintenance/checkpoint writes. They stop
+                // consuming once quit_ is set; seed reads belong to the read
+                // pool even during shutdown. While seed reads occupy the
+                // device the write dequeue HOLDS (no timeout) - the DRAM-less
+                // QLC interleaves reads and writes on the same dies:
+                // measured pure reads 2156 MB/s vs 75-150 MB/s with
+                // checkpoint writes in flight (a 146 MiB state image
+                // stretched to 49s). Phasing restores the device's read
+                // bandwidth. Promise-waiting reads are EXCLUDED from the
+                // occupancy count: they wait for a write, so gating on them
+                // would deadlock - with them excluded, the write that clears
+                // their promise is never gated behind them.
                 qcv_.wait(lock, [this] {
-                    return quit_ || !queue_.empty() || !priority_queue_.empty();
+                    if (quit_) { return true; }
+                    if (!seed_queue_.empty()) { return true; }
+                    if (!queue_.empty() || !priority_queue_.empty()) {
+                        return in_flight_reads_ <= promise_wait_reads_;
+                    }
+                    return false;
                 });
                 if (quit_ && queue_.empty() && priority_queue_.empty()) { return; }
                 if (queue_.empty() && priority_queue_.empty()) { continue; }
@@ -283,18 +286,15 @@ void DiskKVBridge::worker_loop(bool read_worker) {
         }
         spill_queued(job);
         bool flush = false;
-        if (!read_worker) {
+        {
             std::unique_lock<std::mutex> lock(qmu_);
             // Consecutive resumable tickets have scheduler gaps. Coalesce them;
             // waiting releases qmu and never delays try_submit on the engine.
-            const auto maintenance_empty = [this] {
-                return queue_.empty() && priority_queue_.empty();
-            };
-            if (maintenance_empty() && flush_pending_ != 0 && !quit_) {
+            if (queued_jobs() == 0 && flush_pending_ != 0 && !quit_) {
                 qcv_.wait_for(lock, std::chrono::milliseconds(10),
-                              [&] { return quit_ || !maintenance_empty(); });
+                              [this] { return quit_ || queued_jobs() != 0; });
             }
-            flush = maintenance_empty() && flush_pending_ != 0;
+            flush = queued_jobs() == 0 && flush_pending_ != 0;
             // Claim this batch under the same lock as every increment. Writes
             // completing after the claim belong to the next batch; never clear
             // their count after the (unlocked) I/O.
@@ -322,7 +322,7 @@ void DiskKVBridge::worker_loop(bool read_worker) {
                 if (job.completion) { job.completion->status.store(SpillStatus::Failed, std::memory_order_release); }
                 if (job.read) { job.read->result.store(DiskReadResult::IOFailure, std::memory_order_release); }
                 if (job.probe_batch) { job.probe_batch->ready.store(true, std::memory_order_release); }
-                if (!job.read && !job.probe_batch && !job.probe) { promise_done(job.id, job.kind); }
+                if (!job.read && !job.probe_batch) { promise_done(job.id); }
             }
             std::lock_guard<std::mutex> lock(qmu_);
             if (read_worker) { in_flight_reads_ -= (in_flight_reads_ > 0 ? 1 : 0); }
@@ -333,7 +333,7 @@ void DiskKVBridge::worker_loop(bool read_worker) {
                 if (job.completion) { job.completion->status.store(SpillStatus::Failed, std::memory_order_release); }
                 if (job.read) { job.read->result.store(DiskReadResult::IOFailure, std::memory_order_release); }
                 if (job.probe_batch) { job.probe_batch->ready.store(true, std::memory_order_release); }
-                if (!job.read && !job.probe_batch && !job.probe) { promise_done(job.id, job.kind); }
+                if (!job.read && !job.probe_batch) { promise_done(job.id); }
             }
             std::lock_guard<std::mutex> lock(qmu_);
             if (job.read) { in_flight_reads_ -= (in_flight_reads_ > 0 ? 1U : 0U); }
@@ -368,7 +368,7 @@ bool DiskKVBridge::spill_page(const DiskKVIdentity& id, DiskKVKind kind,
         stats_.queue_drops += 1;
         return false;  // backpressure: page won't be restorable (recompute later)
     }
-    promise_add(id, kind);
+    promise_add(id);
     queue_.emplace_back(SpillJob{id, kind, {bytes.begin(), bytes.end()}, {}, {}, false, {}, {}});
     qcv_.notify_all();
     return true;
@@ -399,7 +399,7 @@ bool DiskKVBridge::spill_page_wait(const DiskKVIdentity& id, DiskKVKind kind,
         return false;
     }
     if (quit_) { return false; }
-    promise_add(id, kind);
+    promise_add(id);
     queue_.emplace_back(SpillJob{id, kind, {bytes.begin(), bytes.end()}, {}, {}, false, {}, {}});
     qcv_.notify_all();
     return true;
@@ -409,17 +409,12 @@ ReadTicket DiskKVBridge::try_read(const DiskKVIdentity& id, DiskKVKind kind,
                                   std::span<std::byte> dst) {
     if (volume_breaker_tripped()) { return {}; }   // volume wedged: reject submission
     std::unique_lock<std::mutex> lock(qmu_, std::try_to_lock);
-    if (!lock) {
-        // Same contract as try_read_priority: lock contention is not refusal.
-        lock.lock();
-    }
     // Read admission is judged against the READ budget alone: a write backlog
     // parked on QLC-stalled workers must never refuse a seed page read.
-    if (quit_ || read_outstanding() >= kReadBudget) {
+    if (!lock || quit_ || read_outstanding() >= kReadBudget) {
         return {};
     }
     auto ticket = std::make_shared<ReadCompletion>();
-    ticket->progress_at_submit = last_read_done_ms().load(std::memory_order_acquire);
     if (!enabled_ || kind_index(kind) >= std::size(families_) || !family(kind).store) {
         ticket->result.store(DiskReadResult::Disabled, std::memory_order_release);
         return ticket;
@@ -428,15 +423,8 @@ ReadTicket DiskKVBridge::try_read(const DiskKVIdentity& id, DiskKVKind kind,
         ticket->result.store(DiskReadResult::BadSize, std::memory_order_release);
         return ticket;
     }
-    // Submit-time pin: once queued, the page can never be stolen by a bulk
-    // eviction racing this read. A Missing here is honest (not indexed).
-    if (!family(kind).store->pin_read(id)) {
-        ticket->result.store(DiskReadResult::Missing, std::memory_order_release);
-        return ticket;
-    }
     SpillJob job{};
     job.id = id; job.kind = kind; job.read = ticket; job.read_dst = dst;
-    job.pre_pinned = true;
     queue_.push_back(std::move(job));
     queued_reads_ += 1;
     lock.unlock();
@@ -448,6 +436,10 @@ void DiskKVBridge::spill_queued(SpillJob& job) {
     if (job.read) {
         DiskReadResult result = DiskReadResult::IOFailure;
         try {
+            // The probe may have selected this page while its write was still
+            // promised (a chain racing its own checkpoint). Wait for the write
+            // to land; a bounded wait, paid only by reads of promised pages.
+            wait_promise_clear(job.id);
             const auto page_started = std::chrono::steady_clock::now();
             if (job.read_dst.size() >= kLargeIOBytes) {
                 result = bounded_large_read(job);
@@ -480,23 +472,6 @@ void DiskKVBridge::spill_queued(SpillJob& job) {
                 ++stats_.restores; stats_.restore_bytes += job.read_dst.size();
             } else { ++stats_.restore_misses; }
         } catch (...) {}
-        note_read_done();   // any completion (success or failure) is progress
-        // Release the submit-time pin (counter-based; read_page_result's own
-        // internal pin/unpin is independent and self-balanced).
-        if (job.pre_pinned) {
-            family(job.kind).store->unpin_read(job.id);
-            job.pre_pinned = false;
-        }
-        // Self-heal: a queued read holds the submit-time pin while the store
-        // read runs, so read_page_result's readers_==0 drop cannot fire for
-        // it; drop here instead, with the last pin released. Data-level
-        // failures only: Missing is an honest hole, IOFailure is
-        // volume-transient (pages must survive a reset storm for later
-        // rounds), and a dropped row is simply rewritten by the next spill.
-        if (result == DiskReadResult::BadCRC || result == DiskReadResult::BadIdentity ||
-            result == DiskReadResult::BadHeader) {
-            family(job.kind).store->heal_drop(job.id);
-        }
         // Final access to borrowed bytes precedes release acknowledgement.
         job.read_dst = {};
         job.read->result.store(result, std::memory_order_release);
@@ -530,7 +505,7 @@ void DiskKVBridge::spill_queued(SpillJob& job) {
     const auto finish = [&](SpillStatus status) {
         // The write left the promised set (landed, dropped or failed) before
         // the ack: a waiter's read must never block on a settled job.
-        if (!job.probe) { promise_done(job.id, job.kind); }
+        promise_done(job.id);
         // Release owned capacity BEFORE ack permits the producer's next buffer.
         // Borrowed owner-spill jobs have an empty vector and are unchanged.
         std::vector<std::byte>().swap(job.bytes);
@@ -546,6 +521,10 @@ void DiskKVBridge::spill_queued(SpillJob& job) {
         return;
     }
     const auto bytes = job.borrowed.empty() ? std::span<const std::byte>(job.bytes) : job.borrowed;
+    // Phase gate: a page write landing mid-restore collapses the seed's read
+    // bandwidth ~15x on this DRAM-less QLC (pure reads 2156 MB/s vs 75-150
+    // MB/s interleaved). Hold briefly while reads are in flight.
+    wait_read_phase_clear();
     if (f.store == nullptr || bytes.size() != f.stride) {
         if (f.store != nullptr) {
             disk_kv_logf('E', "l3-bridge",
@@ -558,7 +537,7 @@ void DiskKVBridge::spill_queued(SpillJob& job) {
         finish(SpillStatus::Failed);
         return;
     }
-    std::vector<DiskKVStore::EvictedPage> evicted;
+    std::vector<std::uint32_t> evicted;
     if (!f.store->upsert_page(job.id, bytes, &evicted)) {
         // The disk tier is a pure cache: a failed write (store full with no
         // evictable victim, or I/O error) must degrade to "page not cached"
@@ -573,11 +552,6 @@ void DiskKVBridge::spill_queued(SpillJob& job) {
         finish(SpillStatus::Dropped);
         return;
     }
-    // A KV page lives as (MainKV, BackendKV) under one identity: evicting
-    // the written side's victims must take the twins with them, or the
-    // orphan accumulates as dead bytes while its absence digs an independent
-    // hole into the twin chain (probe walks stop at the first hole).
-    evict_pairs(job.kind, evicted);
     // Batched index durability (see flush_pending_ in the header): a per-page
     // atomic index rewrite dominated large owner-death sweeps.
     bool flush = false;
@@ -663,7 +637,7 @@ SpillTicket DiskKVBridge::try_submit(const DiskKVIdentity& id, DiskKVKind kind,
     auto ticket = std::make_shared<SpillCompletion>();
     SpillJob job{}; job.id = id; job.kind = kind; job.completion = ticket; job.borrowed = bytes;
     queue_.push_back(std::move(job));
-    promise_add(id, kind);
+    promise_add(id);
     if (bridge_trace()) {
         disk_kv_logf('D', "l3-bridge", "submit | id=%llu/%llu kind=%u queued=%zu in_flight=%zu",
                      static_cast<unsigned long long>(id.lo), static_cast<unsigned long long>(id.hi),
@@ -687,27 +661,22 @@ SpillTicket DiskKVBridge::try_submit_owned(const DiskKVIdentity& id, DiskKVKind 
     auto& job = queue_.back();
     job.id = id; job.kind = kind; job.completion = ticket;
     job.bytes.swap(bytes);
-    promise_add(id, kind);
+    promise_add(id);
     qcv_.notify_all();
     return ticket;
 }
 
 SpillTicket DiskKVBridge::try_submit_owned_priority(const DiskKVIdentity& id, DiskKVKind kind,
-                                         std::vector<std::byte>& bytes) {
+                                                   std::vector<std::byte>& bytes) {
     std::unique_lock<std::mutex> lock(qmu_, std::try_to_lock);
-    // Priority submissions (seam chain writes) bypass the shared kQueueCap:
-    // a warming-write backlog parked behind the read-phase gate must never
-    // refuse a chain page — refused = unpromised = a probe hole that caps the
-    // next turn's restore depth. Bound: the priority tier itself (chain
-    // volume is per-turn tens of pages; 256 slots ≈ 300 MiB worst case).
-    if (!lock || quit_ || priority_queue_.size() >= kPriorityQueueCap) return {};
+    if (!lock || quit_ || queued_jobs() + in_flight_ + in_flight_reads_ >= kQueueCap) return {};
     auto ticket = std::make_shared<SpillCompletion>();
     // Allocate queue storage BEFORE transferring ownership (exception-safe retry).
     priority_queue_.emplace_back();
     auto& job = priority_queue_.back();
     job.id = id; job.kind = kind; job.completion = ticket; job.priority = true;
     job.bytes.swap(bytes);
-    promise_add(id, kind);
+    promise_add(id);
     qcv_.notify_all();
     return ticket;
 }
@@ -716,19 +685,10 @@ ReadTicket DiskKVBridge::try_read_priority(const DiskKVIdentity& id, DiskKVKind 
                                            std::span<std::byte> dst) {
     if (volume_breaker_tripped()) { return {}; }   // volume wedged: reject submission
     std::unique_lock<std::mutex> lock(qmu_, std::try_to_lock);
-    if (!lock) {
-        // A busy queue mutex is NOT a refusal: worker pop sections are µs-scale,
-        // but the seed's fill_batch treats a null return as "no capacity this
-        // visit" and closes the batch short — measured 8-page batches at
-        // ~470MB/s where the device streams 2.5GB/s. Block briefly instead;
-        // only real capacity limits (budget) may refuse a seed page read.
-        lock.lock();
-    }
     // Read admission is judged against the READ budget alone: a write backlog
     // parked on QLC-stalled workers must never refuse a seed page read.
-    if (quit_ || read_outstanding() >= kReadBudget) { return {}; }
+    if (!lock || quit_ || read_outstanding() >= kReadBudget) { return {}; }
     auto ticket = std::make_shared<ReadCompletion>();
-    ticket->progress_at_submit = last_read_done_ms().load(std::memory_order_acquire);
     if (!enabled_ || kind_index(kind) >= std::size(families_) || !family(kind).store) {
         ticket->result.store(DiskReadResult::Disabled, std::memory_order_release);
         return ticket;
@@ -737,22 +697,10 @@ ReadTicket DiskKVBridge::try_read_priority(const DiskKVIdentity& id, DiskKVKind 
         ticket->result.store(DiskReadResult::BadSize, std::memory_order_release);
         return ticket;
     }
-    // Submit-time pin (same rationale as try_read): the seed lane is the
-    // request path — its pages must not be stealable while queued.
-    if (!family(kind).store->pin_read(id)) {
-        ticket->result.store(DiskReadResult::Missing, std::memory_order_release);
-        return ticket;
-    }
     SpillJob job{};
     job.id = id; job.kind = kind; job.read = ticket; job.read_dst = dst; job.priority = true;
-    job.pre_pinned = true;
     // Request-path lane: ahead of maintenance even inside the priority tier.
-    try {
-        seed_queue_.push_back(std::move(job));
-    } catch (...) {
-        family(kind).store->unpin_read(id);
-        throw;
-    }
+    seed_queue_.push_back(std::move(job));
     queued_reads_ += 1;
     lock.unlock();
     qcv_.notify_all();
@@ -764,35 +712,26 @@ DiskReadResult DiskKVBridge::bounded_large_read(SpillJob& job) {
     // call returned, so everything it touches is heap-owned by the attempt.
     struct Attempt {
         std::unique_ptr<std::byte[]> buffer;
-        std::mutex mu;
-        std::condition_variable cv;
-        bool done = false;
+        std::atomic<bool> done{false};
         std::atomic<bool> abandoned{false};
         DiskReadResult result = DiskReadResult::IOFailure;
     };
     auto attempt     = std::make_shared<Attempt>();
     const auto n     = job.read_dst.size();
-    // Uninitialized allocation: read_page_result overwrites all n bytes,
-    // avoiding 146 MiB of zero-fill page faults per state restore.
-    attempt->buffer.reset(new std::byte[n]);
+    attempt->buffer  = std::make_unique<std::byte[]>(n);
     const auto id    = job.id;
     const auto kind  = job.kind;
     auto* store      = family(kind).store.get();
     std::thread worker([this, attempt, id, kind, store, n] {
-        const auto res = store->read_page_result(id, {attempt->buffer.get(), n});
-        {
-            std::lock_guard<std::mutex> lock(attempt->mu);
-            attempt->result = res;
-            attempt->done = true;
-        }
-        attempt->cv.notify_one();
+        attempt->result = store->read_page_result(id, {attempt->buffer.get(), n});
+        attempt->done.store(true, std::memory_order_release);
         if (attempt->abandoned.exchange(true)) { abandoned_ios_.fetch_sub(1); }
     });
     const auto deadline = std::chrono::steady_clock::now() + read_deadline();
-    bool finished = false;
-    {
-        std::unique_lock<std::mutex> lock(attempt->mu);
-        finished = attempt->cv.wait_until(lock, deadline, [&] { return attempt->done; });
+    bool finished = attempt->done.load(std::memory_order_acquire);
+    while (!finished && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        finished = attempt->done.load(std::memory_order_acquire);
     }
     if (finished) {
         worker.join();
@@ -818,7 +757,7 @@ bool DiskKVBridge::bounded_sync_write(const DiskKVIdentity& id, DiskKVKind kind,
                                       std::span<const std::byte> bytes) {
     struct Attempt {
         std::vector<std::byte> bytes;
-        std::vector<DiskKVStore::EvictedPage> evicted;
+        std::vector<std::uint32_t> evicted;
         std::atomic<bool> done{false};
         std::atomic<bool> abandoned{false};
         bool ok = false;
@@ -826,13 +765,14 @@ bool DiskKVBridge::bounded_sync_write(const DiskKVIdentity& id, DiskKVKind kind,
     auto attempt    = std::make_shared<Attempt>();
     attempt->bytes.assign(bytes.begin(), bytes.end());
     auto* store     = family(kind).store.get();
-    promise_add(id, kind);
+    promise_add(id);
     async_live_.fetch_add(1, std::memory_order_relaxed);
-    std::thread worker([this, attempt, id, kind, store] {
+    std::thread worker([this, attempt, id, store] {
+        wait_read_phase_clear();   // phase the 146 MiB write off the seed's reads
         attempt->ok = store->upsert_page(id, attempt->bytes, &attempt->evicted);
         attempt->done.store(true, std::memory_order_release);
         if (attempt->abandoned.exchange(true)) { abandoned_ios_.fetch_sub(1); }
-        promise_done(id, kind);
+        promise_done(id);
         async_live_.fetch_sub(1, std::memory_order_release);
         qcv_.notify_all();
     });
@@ -859,78 +799,12 @@ bool DiskKVBridge::bounded_sync_write(const DiskKVIdentity& id, DiskKVKind kind,
     worker.join();
     if (!attempt->ok) { return false; }
     const std::size_t evicted_n = attempt->evicted.size();
-    evict_pairs(kind, attempt->evicted);
     store->flush_index();
     std::lock_guard<std::mutex> lock(mu_);
     stats_.spills += 1;
     stats_.spill_bytes += bytes.size();
     stats_.evicted_slots += evicted_n;
     return true;
-}
-
-DiskKVBridge::AsyncWriteSlot*
-DiskKVBridge::try_claim_async_slot(std::size_t bytes, std::chrono::milliseconds max_wait) {
-    // Copy happens on the CALLING thread: the source (a D2H scratch or a dying
-    // owner's host view) is typically leased and must be releasable the moment
-    // the claim returns. The transient writer touches only ring-owned memory
-    // and the store.
-    const auto deadline = std::chrono::steady_clock::now() + max_wait;
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lock(async_mu_);
-            for (auto& candidate : async_slots_) {
-                if (candidate.busy) { continue; }
-                candidate.busy = true;
-                try {
-                    if (candidate.capacity != bytes) {
-                        candidate.bytes = std::make_unique<std::byte[]>(bytes);
-                        candidate.capacity = bytes;
-                    }
-                    return &candidate;
-                } catch (...) {
-                    candidate.busy = false;
-                    throw;
-                }
-            }
-        }
-        if (max_wait.count() == 0 || std::chrono::steady_clock::now() >= deadline) {
-            return nullptr;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-}
-
-void DiskKVBridge::launch_async_write(AsyncWriteSlot* slot, const DiskKVIdentity& id,
-                                      DiskKVKind kind, DiskKVStore* store, std::size_t bytes) {
-    promise_add(id, kind);
-    const auto payload = std::span<const std::byte>(slot->bytes.get(), bytes);
-    async_live_.fetch_add(1, std::memory_order_relaxed);
-    std::thread writer([this, slot, id, kind, store, payload] {
-        std::vector<DiskKVStore::EvictedPage> evicted;
-        const bool ok = store->upsert_page(id, payload, &evicted);
-        if (!ok) {
-            disk_kv_logf('W', "l3-bridge",
-                         "async write failed | kind=%u id=%llu/%llu | degrade to delta recompute",
-                         static_cast<unsigned>(kind),
-                         static_cast<unsigned long long>(id.lo),
-                         static_cast<unsigned long long>(id.hi));
-        } else {
-            evict_pairs(kind, evicted);
-            store->flush_index();
-            std::lock_guard<std::mutex> lock(mu_);
-            stats_.spills += 1;
-            stats_.spill_bytes += payload.size();
-            stats_.evicted_slots += evicted.size();
-        }
-        promise_done(id, kind);   // landed or failed: waiters stop waiting either way
-        {
-            std::lock_guard<std::mutex> lock(async_mu_);
-            slot->busy = false;
-        }
-        async_live_.fetch_sub(1, std::memory_order_release);
-        qcv_.notify_all();
-    });
-    writer.detach();
 }
 
 bool DiskKVBridge::spill_page_async(const DiskKVIdentity& id, DiskKVKind kind,
@@ -946,39 +820,67 @@ bool DiskKVBridge::spill_page_async(const DiskKVIdentity& id, DiskKVKind kind,
             return true;  // already restorable (dedupe)
         }
     }
-    AsyncWriteSlot* slot = try_claim_async_slot(bytes.size(), std::chrono::milliseconds(0));
-    if (slot == nullptr) {
-        // Saturated ring. The load-bearing owner-death states must not
-        // silently skip - a missing endpoint state orphans the whole
-        // persisted chain and the next round pays a full recompute.
-        // Degrade to the bounded synchronous write (the pre-async
-        // behavior, bounded by the write deadline) instead.
-        if (wait_for_slot) { return bounded_sync_write(id, kind, bytes); }
-        return false;
-    }
-    std::memcpy(slot->bytes.get(), bytes.data(), bytes.size());
-    launch_async_write(slot, id, kind, f.store.get(), bytes.size());
-    return true;
-}
-
-bool DiskKVBridge::spill_page_async_bounded(const DiskKVIdentity& id, DiskKVKind kind,
-                                            std::span<const std::byte> bytes,
-                                            std::chrono::milliseconds max_wait) {
-    if (!enabled_ || kind_index(kind) >= std::size(families_)) { return false; }
-    if (volume_breaker_tripped()) { return false; }
-    const Family& f = family(kind);
-    if (f.store == nullptr || bytes.size() != f.stride) { return false; }
+    // Claim a ring slot and copy the payload on the CALLING thread: the source
+    // (a D2H scratch or a dying owner's host view) is typically leased and
+    // must be releasable the moment this call returns. The transient writer
+    // touches only ring-owned memory and the store.
+    AsyncWriteSlot* slot = nullptr;
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (f.store->contains(id)) {
-            stats_.spill_dups += 1;
-            return true;  // already restorable (dedupe)
+        std::lock_guard<std::mutex> lock(async_mu_);
+        for (auto& candidate : async_slots_) {
+            if (!candidate.busy) { slot = &candidate; break; }
+        }
+        if (slot == nullptr) {
+            // Saturated ring. The load-bearing owner-death states must not
+            // silently skip - a missing endpoint state orphans the whole
+            // persisted chain and the next round pays a full recompute.
+            // Degrade to the bounded synchronous write (the pre-async
+            // behavior, bounded by the write deadline) instead.
+            if (wait_for_slot) { return bounded_sync_write(id, kind, bytes); }
+            return false;
+        }
+        slot->busy = true;
+        try {
+            if (slot->capacity != bytes.size()) {
+                slot->bytes = std::make_unique<std::byte[]>(bytes.size());
+                slot->capacity = bytes.size();
+            }
+            std::memcpy(slot->bytes.get(), bytes.data(), bytes.size());
+        } catch (...) {
+            slot->busy = false;
+            throw;
         }
     }
-    AsyncWriteSlot* slot = try_claim_async_slot(bytes.size(), max_wait);
-    if (slot == nullptr) { return false; }   // drop: never block the request path
-    std::memcpy(slot->bytes.get(), bytes.data(), bytes.size());
-    launch_async_write(slot, id, kind, f.store.get(), bytes.size());
+    promise_add(id);
+    auto* store = f.store.get();
+    const auto payload = std::span<const std::byte>(slot->bytes.get(), bytes.size());
+    async_live_.fetch_add(1, std::memory_order_relaxed);
+    std::thread writer([this, slot, id, kind, store, payload] {
+        wait_read_phase_clear();   // phase the 146 MiB write off the seed's reads
+        std::vector<std::uint32_t> evicted;
+        const bool ok = store->upsert_page(id, payload, &evicted);
+        if (!ok) {
+            disk_kv_logf('W', "l3-bridge",
+                         "async write failed | kind=%u id=%llu/%llu | degrade to delta recompute",
+                         static_cast<unsigned>(kind),
+                         static_cast<unsigned long long>(id.lo),
+                         static_cast<unsigned long long>(id.hi));
+        } else {
+            store->flush_index();
+            std::lock_guard<std::mutex> lock(mu_);
+            stats_.spills += 1;
+            stats_.spill_bytes += payload.size();
+            stats_.evicted_slots += evicted.size();
+        }
+        promise_done(id);   // landed or failed: waiters stop waiting either way
+        {
+            std::lock_guard<std::mutex> lock(async_mu_);
+            slot->busy = false;
+        }
+        async_live_.fetch_sub(1, std::memory_order_release);
+        qcv_.notify_all();
+    });
+    writer.detach();
     return true;
 }
 
@@ -1008,38 +910,50 @@ bool DiskKVBridge::restore_page(const DiskKVIdentity& id, DiskKVKind kind,
 DiskKVBridge::LiveState DiskKVBridge::live_state() {
     std::lock_guard<std::mutex> lock(qmu_);
     return {seed_queue_.size(), priority_queue_.size(), queue_.size(),
-            in_flight_, in_flight_reads_,
+            in_flight_, in_flight_reads_, promise_wait_reads_,
             volume_breaker_tripped()};
 }
 
-void DiskKVBridge::evict_pairs(DiskKVKind written,
-                               const std::vector<DiskKVStore::EvictedPage>& evicted) {
-    if (evicted.empty()) { return; }
-    const int wi = static_cast<int>(kind_index(written));
-    const int si = wi == static_cast<int>(DiskKVKind::MainKV)
-                       ? static_cast<int>(DiskKVKind::BackendKV)
-                       : wi == static_cast<int>(DiskKVKind::BackendKV)
-                             ? static_cast<int>(DiskKVKind::MainKV)
-                             : -1;   // state images have no twin
-    if (si < 0) { return; }
-    Family& sibling = families_[si];
-    if (sibling.store == nullptr) { return; }
-    std::vector<DiskKVIdentity> ids;
-    ids.reserve(evicted.size());
-    for (const auto& page : evicted) { ids.push_back(page.id); }
-    sibling.store->evict_identities(ids);
-    std::lock_guard<std::mutex> lock(mu_);
-    stats_.evicted_slots += ids.size();
+void DiskKVBridge::wait_read_phase_clear() {
+    // Phase gate for direct writers (ring/async state images): while seed
+    // reads occupy the device, hold the write so the drive phases reads and
+    // writes instead of interleaving them. Promise-waiting reads are
+    // excluded (they wait for a write); the write-side worker gate runs
+    // ahead of them, so this loop cannot starve.
+    while (true) {
+        {
+            std::lock_guard<std::mutex> lock(qmu_);
+            if (in_flight_reads_ <= promise_wait_reads_) { return; }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
 }
 
-bool DiskKVBridge::state_image_indexed(const DiskKVIdentity& id) const {
-    return indexed(id, DiskKVKind::StateImage);
-}
-
-bool DiskKVBridge::indexed(const DiskKVIdentity& id, DiskKVKind kind) const {
-    if (!enabled_ || kind_index(kind) >= std::size(families_)) { return false; }
-    const Family& f = family(kind);
-    return f.store != nullptr && f.store->contains(id);
+void DiskKVBridge::wait_promise_clear(const DiskKVIdentity& id) {
+    // A read racing its own chain's checkpoint: the probe selected this page
+    // because the write is PROMISED (submitted, not landed). Wait for the
+    // write to finish instead of failing the whole restore. 35s = the write
+    // deadline (30s) plus margin: a 146 MiB state image legitimately takes
+    // that long on this QLC volume, and a promise wait that gives up early
+    // turns a 1-3s restore into a 40-50s full GPU recompute. The read has
+    // already been dequeued here, so the queue deadline no longer applies.
+    // While waiting, the read is excluded from the write-side phase gate's
+    // occupancy (it waits FOR a write; gating on it would deadlock).
+    const auto wait = write_deadline() + std::chrono::milliseconds(5000);
+    const auto deadline = std::chrono::steady_clock::now() + wait;
+    {
+        std::lock_guard<std::mutex> lock(qmu_);
+        promise_wait_reads_ += 1;
+    }
+    while (promised(id)) {
+        if (std::chrono::steady_clock::now() >= deadline) { break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    {
+        std::lock_guard<std::mutex> lock(qmu_);
+        promise_wait_reads_ -= (promise_wait_reads_ > 0 ? 1U : 0U);
+    }
+    qcv_.notify_all();
 }
 
 bool DiskKVBridge::contains(const DiskKVIdentity& id, DiskKVKind kind) const {
@@ -1047,7 +961,7 @@ bool DiskKVBridge::contains(const DiskKVIdentity& id, DiskKVKind kind) const {
     const Family& f = family(kind);
     if (f.store == nullptr) { return false; }
     if (f.store->contains(id)) { return true; }
-    return promised(id, kind);   // submitted write still in flight
+    return promised(id);   // submitted write still in flight
 }
 
 std::size_t DiskKVBridge::probe_prefix(const std::vector<DiskKVIdentity>& page_ids,
@@ -1082,42 +996,11 @@ void DiskKVBridge::touch(const DiskKVIdentity& id, DiskKVKind kind) {
     f.store->touch(id);
 }
 
-bool DiskKVBridge::touch_lru(const DiskKVIdentity& id, DiskKVKind kind) {
-    if (!enabled_ || kind_index(kind) >= std::size(families_)) { return false; }
+void DiskKVBridge::touch_lru(const DiskKVIdentity& id, DiskKVKind kind) {
+    if (!enabled_ || kind_index(kind) >= std::size(families_)) { return; }
     const Family& f = family(kind);
-    if (f.store == nullptr) { return false; }
-    return f.store->touch_lru(id);
-}
-
-std::size_t DiskKVBridge::probe_batch_sync(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
-                                           std::vector<std::size_t>& missing) {
-    missing.clear();
-    if (!enabled_ || kind_index(kind) >= std::size(families_)) {
-        missing.reserve(ids.size());
-        for (std::size_t i = 0; i < ids.size(); ++i) { missing.push_back(i); }
-        return 0;
-    }
-    const Family& f = family(kind);
-    if (f.store == nullptr) {
-        missing.reserve(ids.size());
-        for (std::size_t i = 0; i < ids.size(); ++i) { missing.push_back(i); }
-        return 0;
-    }
-    std::vector<std::size_t> store_missing;
-    store_missing.reserve(ids.size());
-    std::size_t hits = f.store->touch_batch_lru(ids, store_missing);
-    for (const std::size_t idx : store_missing) {
-        if (promised(ids[idx], kind)) {
-            ++hits;
-        } else {
-            missing.push_back(idx);
-        }
-    }
-    if (hits != 0) {
-        std::lock_guard<std::mutex> lock(mu_);
-        stats_.spill_dups += hits;
-    }
-    return hits;
+    if (f.store == nullptr) { return; }
+    f.store->touch_lru(id);
 }
 
 std::vector<std::uint32_t> DiskKVBridge::live_state_frontiers() const {

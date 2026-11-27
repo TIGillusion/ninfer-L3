@@ -12,11 +12,7 @@
 #include <system_error>
 #include <utility>
 
-#ifdef _WIN32
-#include "core/posix_shim.h"
-#else
 #include <unistd.h>
-#endif
 
 namespace ninfer::runtime {
 
@@ -27,38 +23,7 @@ const std::vector<ContextCostMachinePreset>& compiled_context_cost_defaults();
 namespace {
 
 using Json = nlohmann::json;
-#ifdef _MSC_VER
-// MSVC has no unsigned __int128: the only operations used below are (a) a
-// 64x64->128 product with >=2^64 and >=2^96 comparisons plus >>32 scaling.
-// A 64x64->128 product via _umul128 covers exactly that.
-struct U128 {
-    std::uint64_t lo = 0;
-    std::uint64_t hi = 0;
-};
-inline U128 operator*(std::uint64_t a, U128) = delete;  // no implicit forms
-inline U128 u128_product(std::uint64_t a, std::uint64_t b) noexcept {
-    U128 out{0, 0};
-    out.lo = ::_umul128(a, b, &out.hi);
-    return out;
-}
-constexpr U128 U128_MAX{~0ULL, ~0ULL};
-constexpr U128 U128_SCALED_MAX{~0ULL, 0xFFFFFFFFu};  // (2^64-1) << 32
-inline bool operator>=(const U128& a, const U128& b) noexcept {
-    return a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo);
-}
-inline U128 operator+(const U128& a, std::uint64_t addend) noexcept {
-    U128 out{a.lo + addend, a.hi};
-    if (out.lo < a.lo) { out.hi += 1ULL; }   // carry
-    return out;
-}
-inline U128 operator>>(const U128& a, unsigned shift) noexcept {
-    if (shift == 0) { return a; }
-    if (shift >= 64) { return U128{a.hi >> (shift - 64), 0}; }
-    return U128{(a.lo >> shift) | (a.hi << (64 - shift)), a.hi >> shift};
-}
-#else
 using U128 = unsigned __int128;
-#endif
 
 constexpr std::size_t direction_index(ContextTransferDirection direction) noexcept {
     return static_cast<std::size_t>(direction);
@@ -71,33 +36,18 @@ std::uint64_t saturating_add(std::uint64_t left, std::uint64_t right) noexcept {
 }
 
 std::uint64_t saturating_product(std::uint64_t left, std::uint64_t right) noexcept {
-#ifdef _MSC_VER
-    const U128 product = u128_product(left, right);
-    return product >= U128{std::numeric_limits<std::uint64_t>::max(), 0}
-               ? std::numeric_limits<std::uint64_t>::max()
-               : product.lo;
-#else
     const U128 product = static_cast<U128>(left) * right;
     return product > std::numeric_limits<std::uint64_t>::max()
                ? std::numeric_limits<std::uint64_t>::max()
                : static_cast<std::uint64_t>(product);
-#endif
 }
 
 std::uint64_t q32_product_ns(std::uint64_t coefficient, std::uint64_t units) noexcept {
     if (coefficient == 0 || units == 0) { return 0; }
-#ifdef _MSC_VER
-    const U128 product        = u128_product(coefficient, units);
-    const U128 maximum_scaled = U128_SCALED_MAX;
-    if (product >= maximum_scaled) { return std::numeric_limits<std::uint64_t>::max(); }
-    const U128 rounded = product + (kContextCostQ32One - 1U);
-    return (rounded >> 32U).lo;
-#else
     const U128 product        = static_cast<U128>(coefficient) * units;
     const U128 maximum_scaled = static_cast<U128>(std::numeric_limits<std::uint64_t>::max()) << 32U;
     if (product >= maximum_scaled) { return std::numeric_limits<std::uint64_t>::max(); }
     return static_cast<std::uint64_t>((product + kContextCostQ32One - 1U) >> 32U);
-#endif
 }
 
 void require_object(const Json& value, std::string_view context) {
@@ -456,18 +406,6 @@ price_materialization_machine_work(const ContextMachineCostModel& model,
     std::uint64_t operations = 0;
     accumulate_shape(work.pressure_transfers, result.transferred_bytes, operations);
     accumulate_shape(work.candidate_transfers, result.transferred_bytes, operations);
-    if (work.disk_restore_bytes != 0) {
-        // Honest L3 NVMe restore cost: ~50 ms fixed state/setup floor plus
-        // ~2.5 GB/s streaming rate (0.4 ns/byte). Prevents zero-priced disk
-        // restores from beating RAM/Device resident candidates in planning.
-        constexpr std::uint64_t kDiskRestoreBaseNs = 50'000'000ULL;
-        const std::uint64_t disk_ns =
-            saturating_add(kDiskRestoreBaseNs, (work.disk_restore_bytes / 5ULL) * 2ULL);
-        result.immediate_ns          = saturating_add(result.immediate_ns, disk_ns);
-        result.optimistic_request_ns = saturating_add(result.optimistic_request_ns, disk_ns);
-        result.transferred_bytes     = saturating_add(result.transferred_bytes, work.disk_restore_bytes);
-        operations                   = saturating_add(operations, 1ULL);
-    }
     result.copy_operations = operations > std::numeric_limits<std::uint32_t>::max()
                                  ? std::numeric_limits<std::uint32_t>::max()
                                  : static_cast<std::uint32_t>(operations);

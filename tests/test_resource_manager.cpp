@@ -35,7 +35,6 @@ using ninfer::runtime::ContextTransferRequirement;
 using ninfer::runtime::FinishDisposition;
 using ninfer::runtime::LaneId;
 using ninfer::runtime::MaterializationMachineWork;
-using ninfer::runtime::MaterializationSourceDisposition;
 using ninfer::runtime::PrefillWork;
 using ninfer::runtime::PlanningCandidateId;
 using ninfer::runtime::PlanningOwnerId;
@@ -414,7 +413,6 @@ struct FakePersistentBackfillProof {
 };
 
 struct FakeStartResult {
-    ninfer::runtime::BeginSummary begin;
     FakeSequenceHandle sequence;
 };
 
@@ -433,7 +431,7 @@ struct FakeMaterializationSharedVictimResult {
 };
 
 struct FakeMaterializationSourceResult {
-    MaterializationSourceDisposition disposition = MaterializationSourceDisposition::Retained;
+    PrivateSourceMode mode = PrivateSourceMode::Retain;
     std::optional<FakeContinuationSummary> final_summary;
 };
 
@@ -442,7 +440,6 @@ struct FakeMaterializationSharedSourceResult {
 };
 
 struct FakeMaterializationResult {
-    std::uint32_t slot = 0;
     ContextTransactionStatus status = ContextTransactionStatus::Aborted;
     std::optional<FakeStartResult> published;
     std::optional<FakeMaterializationSourceResult> source;
@@ -640,7 +637,6 @@ public:
                       std::optional<CheckpointRef> checkpoint, bool must_retain_source) {
         ++admission_inspections;
         if (source != nullptr) {
-            require(source->id != released_source_id, "admission saw a released continuation");
             inspected_private_sources.push_back(source->id);
             if (source->content_key != prompt.content_key || !checkpoint) { return std::nullopt; }
         }
@@ -785,13 +781,14 @@ public:
 
     [[nodiscard]] std::optional<FakePersistentBackfillProof>
     prove_persistent_backfill(const FakeRequestBasePlan&, const FakeResourcePlan& candidate,
-                              std::span<const LaneId>) const {
+                              std::span<const FakeSequenceHandle>) const {
         if (candidate.resource_revision() != revision_) { return std::nullopt; }
         return FakePersistentBackfillProof{.revision = revision_};
     }
 
     [[nodiscard]] FakeContextTransactionProgress
-    progress_context_transaction(CancellationFlagView cancellation) {
+    progress_context_transaction(CancellationFlagView cancellation, std::uint32_t decode_ready = 0) {
+        (void)decode_ready;
         require(transaction_kind_ != TransactionKind::None,
                 "fake Program has no context transaction");
         if (progress_in_progress_once) {
@@ -885,13 +882,6 @@ public:
                             ? ContextTransactionStatus::Aborted
                             : ContextTransactionStatus::Published;
         if (retryable_spill_failure) { result.status = ContextTransactionStatus::RetryableFailure; }
-        if (fail_after_source_consume) {
-            require(plan.admission.private_source_id != 0 &&
-                        plan.admission.source_mode == PrivateSourceMode::ConsumeToActive,
-                    "failed activation requires a consumed private source");
-            result.status = ContextTransactionStatus::RetryableFailure;
-            released_source_id = plan.admission.private_source_id;
-        }
         for (std::size_t index = 0; index < plan.private_actions.size(); ++index) {
             const FakeTargetDecision& action = plan.private_actions[index];
             const bool evicted = action.evicts_continuation && !retryable_spill_failure;
@@ -937,13 +927,10 @@ public:
             std::reverse(result.shared_victims.begin(), result.shared_victims.end());
         }
         if (plan.admission.private_source_id != 0) {
-            result.source.emplace();
-            if (fail_after_source_consume) {
-                result.source->disposition = MaterializationSourceDisposition::Released;
-            } else if (result.status == ContextTransactionStatus::Published &&
-                       plan.admission.source_mode == PrivateSourceMode::ConsumeToActive) {
-                result.source->disposition = MaterializationSourceDisposition::Consumed;
-            }
+            result.source = FakeMaterializationSourceResult{
+                .mode = result.status != ContextTransactionStatus::Published
+                            ? PrivateSourceMode::Retain
+                            : plan.admission.source_mode};
         }
         if (plan.admission.shared_source_id != 0) {
             result.shared_source = FakeMaterializationSharedSourceResult{};
@@ -981,16 +968,6 @@ public:
     [[nodiscard]] bool has_context_transaction() const noexcept {
         return transaction_kind_ != TransactionKind::None;
     }
-
-    [[nodiscard]] bool pressure_planning_startable() const noexcept {
-        return !has_context_transaction();
-    }
-
-    [[nodiscard]] bool materialization_reservable() const noexcept {
-        return !has_context_transaction();
-    }
-
-    [[nodiscard]] std::uint32_t free_materialization_slot() const noexcept { return 0; }
 
     [[nodiscard]] FakeCaptureAssessment inspect_capture(const FakeCaptureOffer&,
                                                         const FakeSharedPrefixHandle*,
@@ -1161,8 +1138,6 @@ public:
     bool change_shared_source_residency_on_second_report = false;
     std::uint32_t reported_shared_active_references      = 0;
     bool retryable_spill_failure = false;
-    bool fail_after_source_consume = false;
-    std::optional<std::uint32_t> released_source_id;
     ContextTransactionStatus capture_status              = ContextTransactionStatus::Published;
     FakeCaptureAssessment capture_assessment;
     FakeContinuationSummary capture_summary;
@@ -1219,8 +1194,6 @@ FakePressurePlanningSession::FakePressurePlanningSession(
     candidates_.assign(candidates.begin(), candidates.end());
     candidate_ids_.assign(candidate_ids.begin(), candidate_ids.end());
     for (std::size_t index = 0; index < private_owners.size(); ++index) {
-        require(private_owners[index]->id != program.released_source_id,
-                "pressure planning saw a released continuation");
         owners_.push_back(Owner{.private_handle = private_owners[index],
                                 .id             = private_owner_ids[index],
                                 .shared         = false});
@@ -1810,11 +1783,11 @@ ActiveRequest start_active(FakeManager& manager, FakeProgram& program, std::uint
     require(reserved == FakeManager::MaterializationReserveResult::Reserved,
             "request materialization was not reserved");
     auto outcome = [&]() -> FakeManager::MaterializationOutcome {
-        auto progress = manager.progress_context_transaction(program, {});
+        auto progress = manager.progress_context_transaction(program, {}, 0);
         if (!std::holds_alternative<ContextTransactionInProgress>(progress)) {
             return std::get<FakeManager::MaterializationOutcome>(std::move(progress));
         }
-        auto completed = manager.progress_context_transaction(program, {});
+        auto completed = manager.progress_context_transaction(program, {}, 0);
         return std::get<FakeManager::MaterializationOutcome>(std::move(completed));
     }();
     require(outcome.status == ContextTransactionStatus::Published && outcome.activation,
@@ -2419,7 +2392,7 @@ void test_materialization_abort_preserves_source() {
         require(manager.reserve_materialization(program, std::move(*inspection.choice),
                     FakePreparedPrompt{51}, {}) == FakeManager::MaterializationReserveResult::Reserved,
                 "retryable spill test could not reserve");
-        auto progress = manager.progress_context_transaction(program, {});
+        auto progress = manager.progress_context_transaction(program, {}, 0);
         auto outcome = std::get<FakeManager::MaterializationOutcome>(std::move(progress));
         require(outcome.status == ContextTransactionStatus::RetryableFailure && !outcome.activation,
                 "spill failure was disguised as cancellation/publication");
@@ -2455,7 +2428,7 @@ void test_materialization_abort_preserves_source() {
                                             FakePreparedPrompt{5}, {}) ==
                 FakeManager::MaterializationReserveResult::Reserved,
             "abort test could not reserve materialization");
-    auto progress = manager.progress_context_transaction(program, {});
+    auto progress = manager.progress_context_transaction(program, {}, 0);
     auto outcome  = std::get<FakeManager::MaterializationOutcome>(std::move(progress));
     require(outcome.status == ContextTransactionStatus::Aborted && !outcome.activation,
             "cancelled materialization did not abort before publication");
@@ -2473,44 +2446,6 @@ void test_materialization_abort_preserves_source() {
             "abort restored the wrong source capability");
 }
 
-void test_activation_failure_removes_consumed_source() {
-    FakeManager manager = make_manager(1, 3);
-    FakeProgram program;
-    const ActiveRequest seed = start_active(manager, program, 5, make_base(5), 1);
-    (void)finish_active(manager, program, seed);
-    const ActiveRequest other = start_active(manager, program, 6, make_base(6), 2);
-    (void)finish_active(manager, program, other);
-
-    auto inspection = manager.inspect(program, FakePreparedPrompt{5}, make_base(5), 3);
-    require(inspection.choice && inspection.choice->summary().reusable_prompt_tokens == 16,
-            "activation failure test did not select its private source");
-    program.fail_after_source_consume = true;
-    require(manager.reserve_materialization(program, std::move(*inspection.choice),
-                                            FakePreparedPrompt{5}, {}) ==
-                FakeManager::MaterializationReserveResult::Reserved &&
-                program.started_source_mode == PrivateSourceMode::ConsumeToActive,
-            "activation failure test could not reserve a consuming admission");
-    auto progress = manager.progress_context_transaction(program, {});
-    auto outcome = std::get<FakeManager::MaterializationOutcome>(std::move(progress));
-    require(outcome.status == ContextTransactionStatus::RetryableFailure && !outcome.activation,
-            "failed activation did not return a request-local retryable failure");
-    require(manager.catalog_state(0) == FakeManager::CatalogState::Vacant &&
-                manager.lane_state(LaneId{0}) == ninfer::runtime::LogicalLaneState::Free &&
-                !program.has_context_transaction(),
-            "failed activation left a dead source or reserved lane");
-
-    program.fail_after_source_consume = false;
-    program.required_pressure_actions = 1;
-    program.require_evictions = true;
-    auto retry = manager.inspect(program, FakePreparedPrompt{5}, make_base(5), 4);
-    require(retry.choice && retry.choice->summary().reusable_prompt_tokens == 0,
-            "retry was blocked or reused the released source");
-    auto next = start_active(manager, program, 5, make_base(5), 4);
-    require(program.started_source_id == 0 && next.sequence.id != seed.sequence.id,
-            "the retry did not start a fresh sequence");
-    (void)finish_active(manager, program, next);
-}
-
 void test_committed_victim_survives_transaction_abort() {
     FakeManager manager = make_manager(1, 2);
     FakeProgram program;
@@ -2526,7 +2461,7 @@ void test_committed_victim_survives_transaction_abort() {
                                             FakePreparedPrompt{30}, {}) ==
                 FakeManager::MaterializationReserveResult::Reserved,
             "evicting materialization was not reserved");
-    auto progress = manager.progress_context_transaction(program, {});
+    auto progress = manager.progress_context_transaction(program, {}, 0);
     auto outcome  = std::get<FakeManager::MaterializationOutcome>(std::move(progress));
     require(outcome.status == ContextTransactionStatus::Aborted,
             "pressure transaction did not take the abort path");
@@ -2556,7 +2491,7 @@ void test_uncommitted_pressure_acknowledgement_is_not_degradation() {
                 program.started_action_ids.front() == 1000U + seed.sequence.id,
             "pressure-abort test selected an eviction instead of preserving pressure");
 
-    auto progress = manager.progress_context_transaction(program, {});
+    auto progress = manager.progress_context_transaction(program, {}, 0);
     auto outcome  = std::get<FakeManager::MaterializationOutcome>(std::move(progress));
     RuntimeStats stats;
     manager.populate_runtime_stats(program, stats);
@@ -2587,7 +2522,7 @@ void test_aborted_source_selection_does_not_create_hit_history() {
                                             FakePreparedPrompt{61}, {}) ==
                 FakeManager::MaterializationReserveResult::Reserved,
             "cancelled-hit test could not reserve exact reuse");
-    auto progress = manager.progress_context_transaction(program, {});
+    auto progress = manager.progress_context_transaction(program, {}, 0);
     auto outcome  = std::get<FakeManager::MaterializationOutcome>(std::move(progress));
     require(outcome.status == ContextTransactionStatus::Aborted,
             "cancelled-hit test unexpectedly published its request");
@@ -2776,7 +2711,7 @@ void test_materialization_result_is_validated_before_any_adoption() {
 
     bool rejected = false;
     try {
-        (void)manager.progress_context_transaction(program, {});
+        (void)manager.progress_context_transaction(program, {}, 0);
     } catch (const std::logic_error&) { rejected = true; }
     require(rejected, "malformed materialization result was accepted");
     require(manager.catalog_state(0) == FakeManager::CatalogState::Claimed &&
@@ -2804,7 +2739,7 @@ void test_materialization_result_binds_exact_checkpoint_identity() {
 
     bool rejected = false;
     try {
-        (void)manager.progress_context_transaction(program, {});
+        (void)manager.progress_context_transaction(program, {}, 0);
     } catch (const std::logic_error&) { rejected = true; }
     require(rejected, "same-count checkpoint substitution was accepted");
     require(manager.catalog_state(0) == FakeManager::CatalogState::Claimed,
@@ -2915,7 +2850,7 @@ void test_in_progress_adoption_and_private_capture() {
         manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 1}, true, {});
     require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
             "private capture was not reserved");
-    auto progress = manager.progress_context_transaction(program, {});
+    auto progress = manager.progress_context_transaction(program, {}, 0);
     auto outcome  = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
     require(outcome.status == ContextTransactionStatus::Published &&
                 !manager.context_transaction_kind(),
@@ -3028,7 +2963,7 @@ void test_shared_fanout_keeps_owner_edges_live_across_summary_refresh() {
     require(manager.reserve_active_capture(program, seed.lane, FakeCaptureOffer{.id = 31}, 0, {}) ==
                 FakeManager::ActiveCaptureReserveResult::Reserved,
             "shared-fanout fixture could not publish its source");
-    auto capture_progress = manager.progress_context_transaction(program, {});
+    auto capture_progress = manager.progress_context_transaction(program, {}, 0);
     const auto capture = std::get<FakeManager::ActiveCaptureOutcome>(std::move(capture_progress));
     require(capture.status == ContextTransactionStatus::Published,
             "shared-fanout fixture did not publish its source");
@@ -3083,7 +3018,7 @@ void test_shared_capture_combines_two_pressure_owners() {
         manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 7}, 0, {});
     require(reserved == FakeManager::ActiveCaptureReserveResult::Reserved,
             "shared capture did not reserve a multi-owner pressure target");
-    auto progress      = manager.progress_context_transaction(program, {});
+    auto progress      = manager.progress_context_transaction(program, {}, 0);
     const auto outcome = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
     require(outcome.status == ContextTransactionStatus::Published &&
                 program.started_action_ids.size() == 2,
@@ -3136,7 +3071,7 @@ void test_aborted_shared_capture_start_rolls_back_logical_claims() {
         manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 14}, 0, {});
     require(retried == FakeManager::ActiveCaptureReserveResult::Reserved,
             "aborted shared capture start leaked the shared publication slot");
-    auto progress      = manager.progress_context_transaction(program, {});
+    auto progress      = manager.progress_context_transaction(program, {}, 0);
     const auto outcome = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
     require(outcome.status == ContextTransactionStatus::Published,
             "shared capture retry did not publish after rollback");
@@ -3180,7 +3115,7 @@ void test_capture_result_is_validated_before_any_adoption() {
 
     bool rejected = false;
     try {
-        (void)manager.progress_context_transaction(program, {});
+        (void)manager.progress_context_transaction(program, {}, 0);
     } catch (const std::logic_error&) { rejected = true; }
     require(rejected, "malformed capture result was accepted");
     require(manager.catalog_state(0) == FakeManager::CatalogState::Claimed &&
@@ -3217,7 +3152,7 @@ void test_capture_result_is_adopted_by_owner_identity() {
     require(manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 27}, 0,
                                            {}) == FakeManager::ActiveCaptureReserveResult::Reserved,
             "reordered capture fixture could not reserve pressure");
-    auto progress      = manager.progress_context_transaction(program, {});
+    auto progress      = manager.progress_context_transaction(program, {}, 0);
     const auto outcome = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
     require(outcome.status == ContextTransactionStatus::Published &&
                 manager.catalog_state(0) == FakeManager::CatalogState::Catalogued &&
@@ -3315,7 +3250,7 @@ void test_backfill_proof_and_stats_follow_program_revision() {
     FakeProgram program;
     auto inspection = manager.inspect(program, FakePreparedPrompt{8}, make_base(8), 1);
     require(inspection.choice.has_value(), "backfill test did not produce a candidate plan");
-    const std::array<LaneId, 0> borrowers{};
+    const std::array<FakeSequenceHandle, 0> borrowers{};
     auto proof =
         manager.prove_persistent_backfill(program, make_base(99), *inspection.choice, borrowers);
     require(proof && proof->resource_revision() == program.resource_revision(),
@@ -3374,8 +3309,6 @@ int main() {
     run_test("root lifecycle and prefix reuse", test_root_lifecycle_and_prefix_reuse);
     run_test("stale revision is retryable", test_stale_revision_is_retryable);
     run_test("materialization abort preserves source", test_materialization_abort_preserves_source);
-    run_test("activation failure removes consumed source",
-             test_activation_failure_removes_consumed_source);
     run_test("committed victim survives abort", test_committed_victim_survives_transaction_abort);
     run_test("uncommitted pressure acknowledgement",
              test_uncommitted_pressure_acknowledgement_is_not_degradation);

@@ -8,12 +8,7 @@
 
 #include <spdlog/logger.h>
 
-#ifdef _WIN32
-#include "core/posix_shim.h"
-#include <io.h>
-#else
 #include <sys/mman.h>
-#endif
 
 #include <atomic>
 #include <cerrno>
@@ -27,16 +22,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#ifdef _WIN32
-#include <windows.h>
-#pragma comment(lib, "kernel32.lib")
-inline int mlock(const void* addr, size_t len) {
-    return ::VirtualLock(const_cast<void*>(addr), len) ? 0 : -1;
-}
-inline int munlock(const void* addr, size_t len) {
-    return ::VirtualUnlock(const_cast<void*>(addr), len) ? 0 : -1;
-}
-#endif
 
 namespace {
 

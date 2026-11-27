@@ -946,12 +946,6 @@ struct RuntimeStats {
     std::uint32_t materializing_requests    = 0;
     std::uint32_t capture_pending_requests  = 0;
     std::uint32_t terminal_pending_requests = 0;
-    // Worker-boundary stage currently marked (static string, never freed).
-    // Printed by the heartbeat when a window accounted zero host time: that
-    // signature (host 0 us for whole seconds while requests are resident)
-    // means the boundary is blocked INSIDE one phase, and the stage name is
-    // the only thing that says which one.
-    const char* boundary_stage              = nullptr;
     std::uint64_t active_captures_completed = 0;
     std::uint64_t active_captures_aborted   = 0;
 

@@ -18,25 +18,15 @@
 #include <cstdio>
 #include <cstring>
 
-#ifdef _WIN32
-#include "core/posix_shim.h"
-#include <process.h>
-#else
 #include <execinfo.h>
 #include <fcntl.h>
 #include <sys/types.h>
 #include <unistd.h>
-#endif
 
 namespace ninfer {
 namespace serve {
 namespace fatal {
 
-#ifdef _WIN32
-inline long tid_for_log() { return static_cast<long>(::GetCurrentThreadId()); }
-#else
-inline long tid_for_log() { return static_cast<long>(::gettid()); }
-#endif
 inline std::atomic<bool> reentered{false};
 inline const char* log_path = nullptr;  // set once before any signal can arrive
 
@@ -49,55 +39,18 @@ inline void write_all(int fd, const char* data, std::size_t n) {
     }
 }
 
-#ifdef _WIN32
-inline void handler(int sig) {
-    if (reentered.exchange(true)) { _exit(70); }
-    char buf[192];
-    const int n = std::snprintf(
-        buf, sizeof buf,
-        "fatal_signal signal=%d signame=%s tid=%ld",
-        sig,
-        sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT"
-                         : sig == SIGFPE ? "SIGFPE" : sig == SIGILL ? "SIGILL" : "?",
-        static_cast<long>(tid_for_log()));
-
-    if (n > 0) { write_all(STDERR_FILENO, buf, static_cast<std::size_t>(n)); }
-    int fd = -1;
-    if (log_path != nullptr) {
-        fd = ::open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    }
-    if (fd >= 0 && n > 0) { write_all(fd, buf, static_cast<std::size_t>(n)); }
-    // Stack: CaptureStackBackTrace is not async-signal-safe; the structured
-    // JSON line above is the attribution. Terminate with the recovery
-    // sentinel code (the container restart policy / service wrapper owns
-    // restart semantics; SIGBUS does not exist on Windows).
-    if (fd >= 0) { ::close(fd); }
-    _exit(70);
-}
-
-inline void install(const char* request_log_path) {
-    log_path = request_log_path;
-    std::signal(SIGSEGV, handler);
-    std::signal(SIGFPE, handler);
-    std::signal(SIGILL, handler);
-    std::signal(SIGABRT, handler);
-}
-
-#else // POSIX implementation below
-
 inline void handler(int sig, siginfo_t* info, void* /*context*/) {
     if (reentered.exchange(true)) { _exit(70); }
     char buf[192];
     const int n = std::snprintf(
         buf, sizeof buf,
         "{\"event\":\"fatal_signal\",\"signal\":%d,\"signame\":\"%s\","
-        "\"addr\":\"%p\",\"tid\":%ld}
-",
+        "\"addr\":\"%p\",\"tid\":%ld}\n",
         sig,
         sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS  ? "SIGBUS"
         : sig == SIGABRT ? "SIGABRT"
                          : sig == SIGFPE ? "SIGFPE" : sig == SIGILL ? "SIGILL" : "?",
-        info != nullptr ? info->si_addr : nullptr, static_cast<long>(tid_for_log()));
+        info != nullptr ? info->si_addr : nullptr, static_cast<long>(::gettid()));
     if (n > 0) { write_all(STDERR_FILENO, buf, static_cast<std::size_t>(n)); }
     int fd = -1;
     if (log_path != nullptr) {
@@ -116,7 +69,7 @@ inline void handler(int sig, siginfo_t* info, void* /*context*/) {
     if (fd >= 0) { ::close(fd); }
     ::signal(sig, SIG_DFL);
     ::raise(sig);
-    _exit(70);
+    _exit(70);  // unreachable when raise() kills the process
 }
 
 inline void install(const char* request_log_path) {
@@ -131,8 +84,6 @@ inline void install(const char* request_log_path) {
     ::sigaction(SIGILL, &sa, nullptr);
     ::sigaction(SIGABRT, &sa, nullptr);
 }
-
-#endif // _WIN32
 
 } // namespace fatal
 } // namespace serve

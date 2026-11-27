@@ -6,7 +6,6 @@
 #include <spdlog/logger.h>
 
 #include <algorithm>
-#include <cstring>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -387,15 +386,6 @@ OperationalRecord render_throughput(const ThroughputReport& report) {
         report.interval_seconds > 0.0 ? host_seconds / report.interval_seconds : 0.0;
     out << " | host " << product::format_pretty_percent(host_ratio) << " ("
         << product::format_pretty_duration(host_seconds) << ')';
-    // A window that accounted ~zero host time while requests were resident is
-    // the boundary blocked INSIDE one phase (accounting happens on phase exit,
-    // so `running N` there counts residents, not execution — the GPU is idle).
-    // Name the phase so the wedge identifies itself instead of reading as
-    // "decode is running but the GPU does nothing".
-    if (host_seconds < 0.05 && report.current.boundary_stage != nullptr &&
-        std::strcmp(report.current.boundary_stage, "idle_wait") != 0) {
-        out << " | stage=" << report.current.boundary_stage;
-    }
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 

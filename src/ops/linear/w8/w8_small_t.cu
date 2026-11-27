@@ -10,7 +10,7 @@
 #include <utility>
 
 namespace ninfer::ops::detail {
-namespace ninfer_anon_w8_small_t {
+namespace {
 
 template <class Geometry, int ActiveTokens>
 void launch_exact(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {

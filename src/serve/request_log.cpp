@@ -17,12 +17,7 @@
 #include <system_error>
 #include <utility>
 
-#ifdef _WIN32
-#include "core/posix_shim.h"
-#include <io.h>
-#else
 #include <unistd.h>
-#endif
 
 namespace ninfer::serve {
 namespace {

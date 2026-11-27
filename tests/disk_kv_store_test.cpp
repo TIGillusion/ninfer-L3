@@ -15,16 +15,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <vector>
-#ifdef _WIN32
-// Standalone MSVC build: the Windows port's POSIX shims (unlink/pread/...)
-// cover the test's POSIX surface except mkdir, which keeps POSIX's mode arg.
-#include "core/posix_shim.h"
-#include <direct.h>
-#else
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
+#include <vector>
 
 using namespace ninfer;
 
@@ -50,23 +43,12 @@ constexpr std::uint32_t kMaxSlots = 64;
 int main(int argc, char** argv) {
     const std::string dir = argc > 1 ? argv[1] : "/tmp/dks";
     const std::string path = dir + "/main.diskkv";
-#ifdef _WIN32
-    ::_mkdir(dir.c_str());  // EEXIST is fine
-#else
     ::mkdir(dir.c_str(), 0755);  // EEXIST is fine
-#endif
     ::unlink(path.c_str());
     ::unlink((path + ".idx").c_str());
 
     DiskKVStore::Options opts{.path = path, .slot_size = kSlot, .max_slots = kMaxSlots,
                              .verify_crc = true};
-    // Live counts flow across scenarios: the free-pool refill (a full store's
-    // overflow upsert evicts to the pool target, not exactly one) leaves live
-    // below capacity by design, so later scenarios assert against the count
-    // captured at the previous close instead of a hardcoded capacity.
-    std::uint32_t live_after_overflow = 0;
-    std::uint32_t live_after_fresh    = 0;
-    std::uint32_t live_before_scan    = 0;
 
     // ---- 1. fresh store ----
     {
@@ -113,8 +95,7 @@ int main(int argc, char** argv) {
         DiskKVIdentity o{.lo = 900, .hi = 901, .tag = 0, .frontier = 512};
         auto po = page_of(kSlot, 77);
         CHECK(s.upsert_page(o, std::span<const std::byte>(po.data(), po.size())), "overflow upsert");
-        CHECK(s.live_slots() <= kMaxSlots, "overflow stays within capacity");
-        live_after_overflow = s.live_slots();
+        CHECK(s.live_slots() == kMaxSlots, "overflow stays at capacity");
         CHECK(s.contains(a), "touched key survived LRU");
         CHECK(s.contains(o), "new key present");
 
@@ -132,7 +113,7 @@ int main(int argc, char** argv) {
     {
         DiskKVStore s(opts);
         CHECK(!s.index_rebuilt_from_scan(), "index fast-path load");
-        CHECK(s.live_slots() == live_after_overflow, "live set survived restart");
+        CHECK(s.live_slots() == kMaxSlots, "64 pages survived restart");
         DiskKVIdentity a{.lo = 1, .hi = 2, .tag = 0, .frontier = 64};
         auto pa = page_of(kSlot, 7);
         std::vector<std::byte> dst(kSlot, std::byte{0});
@@ -150,10 +131,7 @@ int main(int argc, char** argv) {
         auto pf = page_of(kSlot, 200);
         CHECK(s.upsert_page(fresh, std::span<const std::byte>(pf.data(), pf.size())),
               "fresh upsert after reopen");
-        // The overflow refill left free slots in the pool, so this insert may
-        // not evict at all; the invariant is capacity plus LRU survival.
-        CHECK(s.live_slots() <= kMaxSlots, "stays within capacity after fresh insert");
-        live_after_fresh = s.live_slots();
+        CHECK(s.live_slots() == kMaxSlots, "evicted one to stay at capacity");
         CHECK(s.contains(fresh), "fresh present");
         CHECK(s.contains(a), "touched-a survived post-reopen LRU");
     }
@@ -181,77 +159,19 @@ int main(int argc, char** argv) {
         }
         // Reopen (fast path): header is intact, so the slot stays listed.
         DiskKVStore s(opts);
-        live_before_scan = s.live_slots();
-        CHECK(live_before_scan == live_after_fresh, "torn slot still listed (header ok)");
+        CHECK(s.live_slots() == kMaxSlots, "torn slot still listed (header ok)");
         // The data is torn: reading it must be a MISS (CRC fails), never a
-        // partial/garbage page returned as good. (The named-identity torn
-        // read, the self-heal drop and the re-spill loop breaker live in
-        // section 3b below.)
-        // Corruption of one slot must not poison the read path for others:
-        // a page inserted AFTER the corruption takes a free slot (the torn
-        // slot stays live) and must read back byte-exact. (The original form
-        // read a pre-existing identity guarded by contains(), which went
-        // vacuously skipped while the index never reloaded, and once reloads
-        // worked it could name the victim itself.)
-        DiskKVIdentity clean{.lo = 7, .hi = 7, .tag = 0, .frontier = 64};
-        auto pclean = page_of(kSlot, 11);
-        CHECK(s.upsert_page(clean, std::span<const std::byte>(pclean.data(), pclean.size())),
-              "clean insert after corruption");
+        // partial/garbage page returned as good.
+        // (We cannot cheaply name the victim identity here without exposing
+        // internals; the read-miss path is exercised via any corrupted read.)
+        // Assert the read of an UN-corrupted identity still works byte-exact.
+        DiskKVIdentity a{.lo = 1, .hi = 2, .tag = 0, .frontier = 64};
+        auto pa = page_of(kSlot, 7);
         std::vector<std::byte> dst(kSlot, std::byte{0});
-        CHECK(s.read_page(clean, std::span<std::byte>(dst.data(), dst.size())), "clean read ok");
-        CHECK(std::memcmp(pclean.data(), dst.data(), kSlot) == 0, "clean bytes intact");
-    }
-
-    // ---- 3b. self-heal: a data-corrupt row must be DROPPED by its failed
-    //   read. The restore stack keeps an indexed-but-unreadable row alive
-    //   forever on its own (probe walks indexed rows regardless of
-    //   readability; the spill skips identities contains() reports as
-    //   restorable), so the failed read itself must clear the row and let
-    //   the next spill rewrite it — the loop breaker for the torn-page
-    //   every-round-full-recompute loop (observed 2026-11-21: one torn slot
-    //   pinned a ~150K-token session at full recompute for hours). The store
-    //   stays OPEN across the corruption: the production torn row is always
-    //   a live row of the running process, never a reopen artifact. ----
-    {
-        const std::string heal_path = dir + "/heal.diskkv";
-        ::unlink(heal_path.c_str());
-        ::unlink((heal_path + ".idx").c_str());
-        DiskKVStore::Options hopts{.path = heal_path, .slot_size = kSlot, .max_slots = 4,
-                                  .verify_crc = true};
-        const DiskKVIdentity b{.lo = 9, .hi = 9, .tag = 0, .frontier = 64};
-        DiskKVStore s(hopts);
-        auto pb = page_of(kSlot, 3);
-        CHECK(s.upsert_page(b, std::span<const std::byte>(pb.data(), pb.size())),
-              "heal: upsert single page");
-        auto live = s.live_slot_list();
-        CHECK(live.size() == 1, "heal: single live slot");
-        const std::uint32_t victim = live.front();
-        // Corrupt the slot's committed bytes behind the store's back (the
-        // hard-kill-mid-spill shape: index row valid, payload torn).
-        FILE* f = std::fopen(heal_path.c_str(), "r+b");
-        CHECK(f != nullptr, "heal: open backing file for corruption");
-        if (f) {
-            std::fseek(f, static_cast<long>(
-                              static_cast<std::size_t>(victim) * kSlotBytes + 48 + 123),
-                       SEEK_SET);
-            const int x = 0xFF;
-            std::fwrite(&x, 1, 1, f);
-            std::fclose(f);
+        if (s.contains(a)) {
+            CHECK(s.read_page(a, std::span<std::byte>(dst.data(), dst.size())), "clean read ok");
+            CHECK(std::memcmp(pa.data(), dst.data(), kSlot) == 0, "clean bytes intact");
         }
-        CHECK(s.contains(b), "heal: torn row indexed");
-        std::vector<std::byte> dst(kSlot, std::byte{0});
-        const auto r = s.read_page_result(b, std::span<std::byte>(dst.data(), dst.size()));
-        CHECK(r == DiskReadResult::BadCRC, "heal: torn read is BadCRC");
-        CHECK(!s.contains(b), "heal: row DROPPED after BadCRC read");
-        CHECK(s.read_page_result(b, std::span<std::byte>(dst.data(), dst.size())) ==
-                  DiskReadResult::Missing,
-              "heal: dropped row reads as Missing");
-        // The production loop breaker: re-spilling the same identity must now
-        // succeed and read back clean.
-        CHECK(s.upsert_page(b, std::span<const std::byte>(pb.data(), pb.size())),
-              "heal: re-spill after drop");
-        CHECK(s.read_page(b, std::span<std::byte>(dst.data(), dst.size())), "heal: healed read ok");
-        CHECK(std::memcmp(pb.data(), dst.data(), kSlot) == 0, "heal: healed bytes intact");
     }
 
     // ---- 4. index loss: delete the index, store must rebuild by full scan
@@ -261,13 +181,7 @@ int main(int argc, char** argv) {
         ::unlink((path + ".idx").c_str());
         DiskKVStore s(opts);
         CHECK(s.index_rebuilt_from_scan(), "rebuilt from header scan");
-        // Whether previously-evicted-but-physically-intact slots resurrect
-        // depends on the eviction discipline (physical zero vs lazy
-        // invalidation at reuse); both are valid cache semantics and per-read
-        // CRC structurally guarantees a torn page is never served as good.
-        // Shared contract: scan loses AT MOST the torn page, capacity holds.
-        CHECK(s.live_slots() + 1 >= live_before_scan, "scan kept the live set minus torn");
-        CHECK(s.live_slots() <= kMaxSlots, "scan stays within capacity");
+        CHECK(s.live_slots() == kMaxSlots - 1, "scan dropped the torn slot");
     }
 
     // ---- 5. capacity_bytes sizing ----

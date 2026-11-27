@@ -43,7 +43,6 @@
 #include <string>
 #include <tuple>
 #include <thread>
-#include <utility>
 #include <vector>
 
 namespace ninfer {
@@ -83,12 +82,6 @@ struct SpillJob {
     ProbeBatchTicket probe_batch;
     std::shared_ptr<struct ReadCompletion> read;
     std::span<std::byte> read_dst;
-    // Pinned at SUBMISSION (store->pin_read): a concurrent bulk eviction can
-    // never steal the page between submission and worker pickup. Unpinned by
-    // the worker once the read settles. (observed 2026-11-17: watermark
-    // refills stole seed pages mid-batch — 14 seeds/night rolled back to full
-    // recompute despite the reserve authorizing a deep restore.)
-    bool pre_pinned = false;
     // Maintenance work (proactive preparation) must not queue behind a flood of
     // on-demand spills: without this the preparation waited ~1.7s per page and
     // never finished, which is exactly the blocking this path exists to remove.
@@ -103,9 +96,6 @@ struct ReadCompletion {
     // — the deadline on the dequeued side (bounded_large_read) never starts for a ticket
     // that is never dequeued. (observed: phase-0 seed read Pending for 300s, exit 75.)
     std::chrono::steady_clock::time_point submitted_at{std::chrono::steady_clock::now()};
-    // Bridge-wide read-completion timestamp captured at submission; the
-    // progress-based deadline compares this against last_read_done_ms().
-    std::int64_t progress_at_submit{0};
 };
 using ReadTicket = std::shared_ptr<ReadCompletion>;
 
@@ -127,18 +117,12 @@ public:
         std::size_t main_page_stride    = 0;  // from HostKVPageLayout(MainKV)
         std::size_t backend_page_stride = 0;  // 0 = family disabled
         std::size_t state_page_stride   = 0;  // 0 = family disabled
-        // Total spill budget; split across ENABLED families 65/10/37 (main/backend/state).
+        // Total spill budget; split across ENABLED families 85/15 (main dominates).
         std::size_t capacity_bytes = 0;  // 0 = disabled
-        // Absolute MainKV budget override (NINFER_L3_MAIN_GIB): when non-zero,
-        // the main family takes exactly this many bytes and the share split
-        // applies only to backend/state — grows main without touching the
-        // other families' on-disk geometries (probe: 2026-11-15 main grew
-        // 57.2->69.2 GiB with backend/state byte-identical).
-        std::size_t main_budget_override = 0;
         bool verify_crc = true;
     };
 
-    // Request-path reads and maintenance writes have separate worker queues.
+    /** Open (create) the per-family backing files. Throws on failure. */
     explicit DiskKVBridge(Options opts);
     ~DiskKVBridge();
 
@@ -197,22 +181,6 @@ public:
     bool spill_page_async(const DiskKVIdentity& id, DiskKVKind kind,
                           std::span<const std::byte> bytes, bool wait_for_slot);
 
-    /** Request-path variant: claim a ring slot waiting AT MOST `max_wait`, then
-     *  DROP the page (return false) instead of degrading to the bounded
-     *  synchronous disk write. The synchronous fallback is right for
-     *  owner-death states (nothing else will ever persist them), but it is
-     *  fatal on the engine boundary: the seam anchor calls this from
-     *  advance_prefill, and a saturated ring under a QLC folding stall blocked
-     *  the boundary for 11-41 s - three decode-ready requests parked with the
-     *  GPU idle while one 146 MiB state image write crawled (observed
-     *  2026-11-25 23:48, 37/39 boundary stalls in prefill_step, host time 0 us
-     *  during the block and ~850% CPU as the write backlog drained). A dropped
-     *  anchor only costs the next turn a shallower restore; a stalled boundary
-     *  costs every resident request. */
-    bool spill_page_async_bounded(const DiskKVIdentity& id, DiskKVKind kind,
-                                  std::span<const std::byte> bytes,
-                                  std::chrono::milliseconds max_wait);
-
     // Null ticket = busy; retry without releasing the owner. No store lock.
     // Borrowed bytes MUST remain immutable/alive until poll != Pending,
     // including cancellation. Worker never accesses SequenceState.
@@ -267,54 +235,17 @@ public:
     // — it only starts once a worker picks the job up. Treat the expiry as IOFailure so the
     // engine degrades to an honest full recompute instead of waiting forever.
     // (observed: phase-0 seed read Pending for 300s, sentinel exit 75.)
-    // Progress-based queue deadline, v2 (2026-11-18): a Pending ticket times
-    // out only when NO read has COMPLETED anywhere in the bridge since the
-    // ticket was submitted AND its wall age exceeds the deadline. Completion
-    // (success or failure) is the only true progress signal: worker dequeues
-    // prove nothing (a dequeue of a 154 MiB state read can legitimately run
-    // minutes), and pure wall age kills healthy seeds whenever a legal
-    // 133K-token prefill occupies the boundary ~21 s (v1 killed 302 seeds in
-    // one 6 h window, 2026-11-18 evening — every admission fell to fresh Root).
-    // Wedged workers complete nothing, so the deadline only fires on real
-    // freezes; busy-but-slow periods never false-fail.
     static DiskReadResult poll(const ReadTicket& ticket,
                                std::chrono::steady_clock::time_point now,
                                std::chrono::milliseconds queue_deadline) noexcept {
         const DiskReadResult result = ticket->result.load(std::memory_order_acquire);
-        if (result != DiskReadResult::Pending) { return result; }
-        // Duration arithmetic ONLY: the previous form subtracted raw
-        // time_since_epoch().count() values (nanoseconds on MSVC AND
-        // libstdc++) against queue_deadline.count() (a raw millisecond
-        // integer), so "aged" actually meant "30,000 ns = 30 us old" — every
-        // Pending ticket timed out at its first poll visit unless another
-        // read happened to complete since submission. That masked itself as
-        // sporadic seed failures for weeks (v1's 302/6h, the 14/24h and
-        // 6/3h windows, 2026-11-21's 31-73ms burst failures) and only
-        // survived because busy periods kept advancing last_read_done_ms().
-        const bool aged = now - ticket->submitted_at > queue_deadline;
-        if (aged && last_read_done_ms().load(std::memory_order_acquire) ==
-                        ticket->progress_at_submit) {
-            // QueueDeadline (NOT IOFailure): a wedged queue is a different
-            // fault from a worker-side read failure, and the seed's forensics
-            // must never misname a corrupt page as a queue freeze (the
-            // blanket IOFailure here once masked exactly that).
-            return DiskReadResult::QueueDeadline;   // aged AND zero completions since submit
+        if (result == DiskReadResult::Pending &&
+            now - ticket->submitted_at > queue_deadline) {
+            return DiskReadResult::IOFailure;
         }
-        return DiskReadResult::Pending;
-    }
-    // Milliseconds (steady clock) of the last completed read (success OR
-    // failure — any completion proves the worker pool is alive).
-    [[nodiscard]] static std::atomic<std::int64_t>& last_read_done_ms() noexcept {
-        static std::atomic<std::int64_t> v{0};
-        return v;
-    }
-    static void note_read_done() noexcept {
-        last_read_done_ms().store(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count(),
-            std::memory_order_release);
+        return result;
     }
     void wait_idle();
-    void wait_for_read(const ReadTicket& ticket, std::chrono::milliseconds timeout);
 
     /** Read one previously spilt page into `dst` (family stride bytes).
      *  Synchronous (reads on the calling thread; the async queue is spill-only),
@@ -329,37 +260,14 @@ public:
      *  more than a single request. */
     bool drop_page(const DiskKVIdentity& id, DiskKVKind kind);
 
-    /** Self-heal passthrough: erase an indexed-but-unreadable row regardless
-     *  of identity protection (DiskKVStore::heal_drop). The engine calls this
-     *  on a seed's data-level read failure AFTER releasing its probe pin —
-     *  with the pin still held the store-side readers_ guard refuses
-     *  silently and the torn row loops the session into an every-round full
-     *  recompute (observed 2026-11-22 12:16: kv-read-badcrc at
-     *  fail_frontier=4992/8640 with no self-heal line). */
-    bool heal_drop(const DiskKVIdentity& id, DiskKVKind kind) {
-        if (!enabled_ || kind_index(kind) >= std::size(families_)) { return false; }
-        Family& f = family(kind);
-        return f.store != nullptr && f.store->heal_drop(id);
-    }
-
-    /** Submit-time read pin (probe-time protection): counter-based, nests with
-     *  read_page_result's own pin. Unpin with unpin_read when the read settles
-     *  or the owning transaction tears down. False = not indexed. */
-    bool pin_read(const DiskKVIdentity& id, DiskKVKind kind) {
-        if (!enabled_ || kind_index(kind) >= std::size(families_)) { return false; }
-        const Family& f = family(kind);
-        return f.store != nullptr && f.store->pin_read(id);
-    }
-    void unpin_read(const DiskKVIdentity& id, DiskKVKind kind) {
-        if (!enabled_ || kind_index(kind) >= std::size(families_)) { return; }
-        const Family& f = family(kind);
-        if (f.store != nullptr) { f.store->unpin_read(id); }
-    }
-    // Duplicate detection includes outstanding writes to this family. Restore
-    // planning uses indexed() because a write promise has no pinnable slot.
+    /** True if this identity's page is restorable on disk right now - or is
+     *  a SUBMITTED write still in flight (promise). The admission probe walks
+     *  chains through this, so a chain whose checkpoint was handed off
+     *  moments ago is selectable; the seed's read of a promised page waits
+     *  for the write to land instead of mis-failing the whole restore
+     *  (observed: back-to-back chain rounds always probed before their own
+     *  checkpoint landed - every round recomputed from zero). */
     [[nodiscard]] bool contains(const DiskKVIdentity& id, DiskKVKind kind) const;
-    [[nodiscard]] bool indexed(const DiskKVIdentity& id, DiskKVKind kind) const;
-    [[nodiscard]] bool state_image_indexed(const DiskKVIdentity& id) const;
 
     /** Read-only benefit probe: longest contiguous prefix (from page 0) of
      *  `page_ids` that is restorable now. Admission-time Root-path requests
@@ -375,24 +283,8 @@ public:
 
     /** Refresh ONLY the in-memory LRU position (no header write, no index
      *  dirtying): the engine's liveness sweep re-ranks eviction by session
-     *  liveness through this, thousands of pages per pass. Returns true when
-     *  the identity actually was resident (a row was refreshed) — the sweep's
-     *  worked-pass heartbeat keys on this. */
-    [[nodiscard]] bool touch_lru(const DiskKVIdentity& id, DiskKVKind kind);
-
-    /** Synchronous in-memory batch probe + LRU refresh (no disk I/O, no write
-     *  queue round-trip). Appends indices of identities that are neither
-     *  indexed nor in-flight promised to `missing` and returns present count. */
-    std::size_t probe_batch_sync(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
-                                 std::vector<std::size_t>& missing);
-
-    /** Capacity accounting for one family (diagnostics; see
-     *  DiskKVStore::DebugCounts). Zeroed when the family is disabled. */
-    [[nodiscard]] DiskKVStore::DebugCounts debug_counts(DiskKVKind kind) const {
-        if (!enabled_ || kind_index(kind) >= std::size(families_)) { return {}; }
-        const Family& f = family(kind);
-        return f.store != nullptr ? f.store->debug_counts() : DiskKVStore::DebugCounts{};
-    }
+     *  liveness through this, thousands of pages per pass. */
+    void touch_lru(const DiskKVIdentity& id, DiskKVKind kind);
 
     /** Frontiers of every live StateImage page (the state image at frontier E
      *  is keyed digest(E) — the same key as the partial tail KV page at E, so
@@ -408,6 +300,7 @@ public:
         std::size_t q;
         std::size_t in_flight;
         std::size_t in_flight_reads;
+        std::size_t promise_wait_reads;
         bool breaker_tripped;
     };
     [[nodiscard]] LiveState live_state();
@@ -448,48 +341,46 @@ private:
     static constexpr std::size_t kAsyncWriteSlots = 12;
     std::mutex async_mu_;
     std::array<AsyncWriteSlot, kAsyncWriteSlots> async_slots_{};
-    /** Claim a ring slot, copying `bytes` into it (source is releasable the
-     *  moment this returns). Waits at most `max_wait` for a free slot; nullptr
-     *  when none frees up in time. Shared by spill_page_async (max_wait = 0)
-     *  and spill_page_async_bounded. */
-    AsyncWriteSlot* try_claim_async_slot(std::size_t bytes,
-                                         std::chrono::milliseconds max_wait);
-    /** Launch the detached writer for a claimed slot: the store write, the
-     *  pair eviction, the index flush, the promise release and the slot
-     *  release all live here. */
-    void launch_async_write(AsyncWriteSlot* slot, const DiskKVIdentity& id, DiskKVKind kind,
-                            DiskKVStore* store, std::size_t bytes);
     // Live fire-and-forget writers; the destructor gives them a bounded
     // window (write deadline) before the stores are torn down.
     std::atomic<std::size_t> async_live_{0};
-    // Count asynchronous writes per family: main, MTP and state may use
-    // the same identity at a token frontier while storing different bytes.
-    using PromiseKey = std::tuple<DiskKVKind, std::uint64_t, std::uint64_t,
-                                  std::uint32_t, std::uint32_t>;
-    static PromiseKey promise_key(const DiskKVIdentity& id, DiskKVKind kind) noexcept {
-        return {kind, id.lo, id.hi, id.tag, id.frontier};
+    // Submitted-but-not-landed write identities (the promise set). Counted:
+    // the same identity can be submitted twice (turn-end checkpoint plus a
+    // dying-owner re-spill). contains() reports promised identities as
+    // present so a probe never rejects a chain whose head write is in
+    // flight; the seed's read of a promised page waits for it to land.
+    // Lock ordering: qmu_ -> promised_mu_ (never the reverse).
+    struct IdentityKey {
+        std::uint64_t lo;
+        std::uint64_t hi;
+        std::uint32_t tag;
+        std::uint32_t frontier;
+        bool operator<(const IdentityKey& o) const {
+            return std::tuple(lo, hi, tag, frontier) <
+                   std::tuple(o.lo, o.hi, o.tag, o.frontier);
+        }
+    };
+    static IdentityKey identity_key(const DiskKVIdentity& id) noexcept {
+        return {id.lo, id.hi, id.tag, id.frontier};
     }
     mutable std::mutex promised_mu_;
-    std::map<PromiseKey, int> promised_;
-    void promise_add(const DiskKVIdentity& id, DiskKVKind kind) {
-        std::lock_guard lock(promised_mu_);
-        ++promised_[promise_key(id, kind)];
+    std::map<IdentityKey, int> promised_;
+    void promise_add(const DiskKVIdentity& id) {
+        std::lock_guard<std::mutex> lock(promised_mu_);
+        promised_[identity_key(id)] += 1;
     }
-    void promise_done(const DiskKVIdentity& id, DiskKVKind kind) noexcept {
-        std::lock_guard lock(promised_mu_);
-        const auto it = promised_.find(promise_key(id, kind));
-        if (it != promised_.end() && --it->second == 0) { promised_.erase(it); }
+    void promise_done(const DiskKVIdentity& id) noexcept {
+        std::lock_guard<std::mutex> lock(promised_mu_);
+        const auto it = promised_.find(identity_key(id));
+        if (it != promised_.end() && --(it->second) <= 0) { promised_.erase(it); }
     }
-    [[nodiscard]] bool promised(const DiskKVIdentity& id, DiskKVKind kind) const {
-        std::lock_guard lock(promised_mu_);
-        return promised_.contains(promise_key(id, kind));
+    [[nodiscard]] bool promised(const DiskKVIdentity& id) const {
+        std::lock_guard<std::mutex> lock(promised_mu_);
+        return promised_.count(identity_key(id)) != 0;
     }
-    // Pair-evict: a KV page exists as (MainKV, BackendKV) under the SAME
-    // identity; evicting one side orphans the other (dead bytes + an
-    // independent hole process on chains that must both stay contiguous for
-    // a restore at depth E). Main evictions evict the backend twin and
-    // vice versa; state images have no twin. One index flush per batch.
-    void evict_pairs(DiskKVKind written, const std::vector<DiskKVStore::EvictedPage>& evicted);
+    /** Read-side wait for a promised write to land (bounded by the write
+     *  deadline). Only reads racing their own chain's checkpoint pay it. */
+    void wait_promise_clear(const DiskKVIdentity& id);
 
     Family& family(DiskKVKind kind);
     const Family& family(DiskKVKind kind) const;
@@ -542,19 +433,23 @@ private:
     bool quit_ = false;
     std::size_t in_flight_ = 0;  // jobs pulled from the queue, not yet applied
     static constexpr std::size_t kQueueCap = 512;  // ~780 MiB in flight at 1.5 MiB/page
-    // Priority tier bound (seam chain writes): independent of kQueueCap so a
-    // warming-write backlog parked behind the read-phase gate can never
-    // refuse a chain page — refused = unpromised AND unwritten = the next
-    // turn's probe stops at that hole and restores shallow. Chain volume is
-    // per-turn tens of pages; 256 slots is a generous worst case.
-    static constexpr std::size_t kPriorityQueueCap = 256;
     // Parallel writers: the store's unlocked data section lets N writers copy
     // pages concurrently; the SSD needs several in-flight streams to reach its
     // bandwidth (single-writer was ~180 MB/s of a ~2 GB/s device through the
     // bind-mount layer). Bookkeeping stays serialized by the store lock.
-    // Sixteen workers. The configured read count reserves that many workers
-    // for seed reads and leaves at least one worker for maintenance.
-    static constexpr std::size_t kWorkerCount = 16;
+    // Twelve workers: 8 read (the Ti600's measured read optimum is QD8 -
+    // 2156 MB/s; QD5 read workers left a third of the bandwidth on the
+    // table) + 4 write for the phase-gated checkpoint stream.
+    static constexpr std::size_t kWorkerCount = 12;
+    // Read/write phase gate: while seed reads occupy the device, write
+    // workers (and the direct writers) hold so the QLC device runs reads
+    // and writes in phases. Measured on the Ti600: pure reads 2156 MB/s;
+    // with a state-image write in flight the same reads collapse to
+    // 75-150 MB/s and the write itself to ~3 MB/s. Promise-waiting reads
+    // are excluded from the occupancy, so the write that clears their
+    // promise is never gated behind them (no deadlock, no timeout needed).
+    /** Hold the caller while non-promise seed reads are in flight. */
+    void wait_read_phase_clear();
     // Read/write worker partition: request-path reads (seed page + state
     // reads) execute on dedicated read workers and can never be stuck
     // behind an in-flight checkpoint/spill write that a QLC GC stall is
@@ -565,11 +460,17 @@ private:
         static const std::size_t value = [] {
             const char* s = std::getenv("NINFER_L3_READ_WORKERS");
             std::size_t v = s != nullptr ? std::strtoul(s, nullptr, 10) : 8;
-            return v == 0 ? 1 : (v < kWorkerCount ? v : kWorkerCount - 1);
+            return v < kWorkerCount ? v : kWorkerCount - 1;
         }();
         return value;
     }
     std::size_t in_flight_reads_ = 0;  // read jobs popped, not yet applied
+    // Reads currently inside wait_promise_clear: they hold a worker but are
+    // WAITING for a write, so they do not occupy the device. The write-side
+    // phase gate subtracts them from in_flight_reads_, which both removes
+    // the gate's timeout (true read/write phasing) and breaks the
+    // promise/gate deadlock without the 8s escape hatch.
+    std::size_t promise_wait_reads_ = 0;
     // Volume-health watch (see spill_queued): consecutive reads slower than
     // kSlowReadMs trip the breaker and fail the restore into a recompute,
     // instead of holding a lane for minutes until the process sentinel.

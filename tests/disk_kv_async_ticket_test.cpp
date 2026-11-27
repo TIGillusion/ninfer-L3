@@ -22,9 +22,8 @@ static SpillStatus poll(SpillTicket t) {
     return DiskKVBridge::poll(t);
 }
 int main() {
-    const auto root = (std::filesystem::temp_directory_path() /
-                       ("ninfer-async-ticket-" + std::to_string(
-                           std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+    const std::string root="/tmp/ninfer-async-ticket-test";
+    std::filesystem::remove_all(root);
     constexpr size_t stride=4096;
     std::vector<std::byte> bytes(stride,std::byte{37}), dst(stride);
     DiskKVIdentity id{.lo=1,.hi=2,.tag=3,.frontier=64};
@@ -33,17 +32,6 @@ int main() {
                        .backend_page_stride=stride,.state_page_stride=stride,
                        .capacity_bytes=32*1024*1024});
         assert(poll(submit(b,id,DiskKVKind::MainKV,{},true))==SpillStatus::Missing);
-        auto main_write = submit(b,id,DiskKVKind::MainKV,bytes);
-        assert(!b.contains(id,DiskKVKind::BackendKV));
-        assert(!b.contains(id,DiskKVKind::StateImage));
-        assert(poll(main_write)==SpillStatus::Written);
-        assert(b.indexed(id,DiskKVKind::MainKV));
-        assert(!b.indexed(id,DiskKVKind::BackendKV));
-        const auto read = b.try_read_priority(id,DiskKVKind::MainKV,dst);
-        assert(read);
-        b.wait_for_read(read,std::chrono::seconds(5));
-        assert(DiskKVBridge::poll(read)==DiskReadResult::Success);
-        assert(bytes==dst);
         for (auto kind:{DiskKVKind::MainKV,DiskKVKind::BackendKV,DiskKVKind::StateImage}) {
             auto t=submit(b,id,kind,bytes);
             assert(poll(t)==SpillStatus::Written);

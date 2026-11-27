@@ -33,7 +33,6 @@
 #include <chrono>
 #include <cstdint>
 #include <array>
-#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -41,7 +40,6 @@
 #include <span>
 #include <unordered_map>
 #include <stdexcept>
-#include <stop_token>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -206,6 +204,13 @@ struct RequestBasePlanImpl<NINFER_QWEN36_VARIANT> {
     qwen3_6::detail::PrefixShortlistDigests prefix_digests;
     std::uint32_t prefix_identity_tag = 0;
     bool allow_prefix_reuse           = false;
+    // Read-only admission preparation (prime_disk_probe): the L3 restore probe
+    // is a pure function of (prefix_digests, prompt_tokens, disk state), so it
+    // can run while another request's context transaction holds the admission
+    // gate. The cached value is advisory - a stale-deep frontier degrades to the
+    // supported honest-recompute path, a stale-shallow one only forgoes reuse.
+    bool disk_probe_primed                    = false;
+    std::optional<std::uint32_t> disk_probe_frontier;
 };
 
 // Program-owned physical planning state shared by request materialization and active capture.
@@ -236,7 +241,6 @@ struct ResourceCandidateState {
     std::uint32_t shared_source_index      = 0;
     std::uint64_t shared_source_generation = 0;
     runtime::PrefillWork remaining_prefill_work;
-    std::uint64_t disk_restore_bytes = 0;
     std::vector<runtime::ContextTransferRequirement> transfer_requirements;
     runtime::PrivateSourceMode source_mode = runtime::PrivateSourceMode::ConsumeToActive;
     detail::PhysicalResources active_optional_resources;
@@ -291,18 +295,15 @@ AdmissionCandidate<NINFER_QWEN36_VARIANT>::AdmissionCandidate(
     : impl_(std::move(impl)) {}
 
 template <>
-AdmissionCandidate<NINFER_QWEN36_VARIANT>::AdmissionCandidate(AdmissionCandidate&& other) noexcept
-    : impl_(std::move(other.impl_)) {}
+AdmissionCandidate<NINFER_QWEN36_VARIANT>::AdmissionCandidate(AdmissionCandidate&&) noexcept =
+    default;
 
 template <>
 AdmissionCandidate<NINFER_QWEN36_VARIANT>&
-AdmissionCandidate<NINFER_QWEN36_VARIANT>::operator=(AdmissionCandidate&& other) noexcept {
-    impl_ = std::move(other.impl_);
-    return *this;
-}
+AdmissionCandidate<NINFER_QWEN36_VARIANT>::operator=(AdmissionCandidate&&) noexcept = default;
 
 template <>
-AdmissionCandidate<NINFER_QWEN36_VARIANT>::~AdmissionCandidate() {}
+AdmissionCandidate<NINFER_QWEN36_VARIANT>::~AdmissionCandidate() = default;
 
 template <>
 CapturePressureCandidate<NINFER_QWEN36_VARIANT>::CapturePressureCandidate(
@@ -311,18 +312,15 @@ CapturePressureCandidate<NINFER_QWEN36_VARIANT>::CapturePressureCandidate(
 
 template <>
 CapturePressureCandidate<NINFER_QWEN36_VARIANT>::CapturePressureCandidate(
-    CapturePressureCandidate&& other) noexcept
-    : impl_(std::move(other.impl_)) {}
+    CapturePressureCandidate&&) noexcept = default;
 
 template <>
 CapturePressureCandidate<NINFER_QWEN36_VARIANT>&
-CapturePressureCandidate<NINFER_QWEN36_VARIANT>::operator=(CapturePressureCandidate&& other) noexcept {
-    impl_ = std::move(other.impl_);
-    return *this;
-}
+CapturePressureCandidate<NINFER_QWEN36_VARIANT>::operator=(CapturePressureCandidate&&) noexcept =
+    default;
 
 template <>
-CapturePressureCandidate<NINFER_QWEN36_VARIANT>::~CapturePressureCandidate() {}
+CapturePressureCandidate<NINFER_QWEN36_VARIANT>::~CapturePressureCandidate() = default;
 
 template <>
 const runtime::RequestPlanSummary&
@@ -504,6 +502,12 @@ struct RequestControl {
         std::uint64_t pending_capture_offer = 0;
         std::uint32_t base                  = 0;
         std::uint32_t cursor                = 0;
+        // L3 (disk) restore: the reuse frontier the engine admission contract was
+        // built on (reusable_prompt_tokens at admission). Normally equal to base;
+        // a failed disk seed keeps the advertised value while prefill replays
+        // [advertised_base, cursor) unreported, so the engine-visible contract
+        // (suffix tokens = prompt_tokens - advertised_base) stays exact.
+        std::uint32_t advertised_base       = 0;
         // Disk probe-depth anchor: the deepest frontier the admission L3 page walk
         // matched this round that no state anchor authorizes yet. Client behaviors
         // that rewrite the conversation tail (per-turn tool/notification blocks
@@ -594,20 +598,14 @@ public:
     [[nodiscard]] bool
     persistent_backfill_safe(const RequestBasePlan& blocked_head,
                              const AdmissionCandidate& candidate,
-                             std::span<const runtime::LaneId> persistent_borrowers) const;
+                             std::span<const SequenceHandle> persistent_borrowers) const;
     [[nodiscard]] ContextTransactionProgress<Variant>
-    progress_context_transaction(runtime::CancellationFlagView cancellation);
+    progress_context_transaction(runtime::CancellationFlagView cancellation,
+                                 std::uint32_t decode_ready);
     void finalize_context_transaction() noexcept;
     [[nodiscard]] bool has_context_transaction() const noexcept;
-    // Mirrors the pressure-planning session constructor's refusal conditions
-    // (open context transaction, pending transaction, or another pressure
-    // planning session). Admissions pre-check this BEFORE paying the
-    // per-candidate inspection: a doomed attempt used to build every
-    // candidate first and throw in the session constructor — pure CPU waste
-    // per doomed admission (194 in one burst window, chronic since 11-15).
-    [[nodiscard]] bool pressure_planning_startable() const noexcept;
     // True when a materialization slot is free (captures are not counted).
-    [[nodiscard]] bool materialization_reservable() const noexcept;
+    [[nodiscard]] bool materialization_slot_free() const noexcept;
     [[nodiscard]] std::uint32_t free_materialization_slot() const noexcept;
     // Destination lane of the slot the next progress call advances.
     [[nodiscard]] std::uint32_t next_materialization_destination() const noexcept;
@@ -746,10 +744,14 @@ public:
     // state slots / KV arena) can neither fail nor block a restore.
     std::optional<HostKVAllocation> l3_kv_scratch;
     std::optional<HostKVAllocation> l3_backend_scratch;
-    // A second restore can borrow its own startup buffers independently.
+    // Second scratch set for the second materialization slot: two concurrent
+    // seeds each borrow their own buffers, so neither serializes on the other.
+    // Proactive/owner spills and slot-0 seeds share the first set (lease
+    // arbitrated, as before); slot-1 seeds use the second set exclusively.
     std::optional<HostKVAllocation> l3_kv_scratch_b;
     std::optional<HostKVAllocation> l3_backend_scratch_b;
     std::optional<qwen3_6::HostStateSlotHandle> l3_state_scratch_b;
+    StateScratchLease l3_state_scratch_lease_b;
     // Dedicated seam-write scratch (two pages each): independent of the shared seed/spill
     // scratch so a proactive owner spill never blocks the prefill seam write.
     std::optional<HostKVAllocation> l3_seam_scratch;
@@ -763,29 +765,13 @@ public:
     // owner spills drained). The single-user scratch contract is gone.
     std::optional<HostKVAllocation> l3_spill_scratch;
     std::optional<HostKVAllocation> l3_spill_backend_scratch;
-    StateScratchLease l3_main_kv_spill_lease;
-    StateScratchLease l3_backend_kv_spill_lease;
     std::optional<qwen3_6::HostStateSlotHandle> l3_state_scratch;
+    StateScratchLease l3_state_scratch_lease;
     // State-image scratch for spill/maintenance writers (endpoint/seam/anchor
     // states), disjoint from both seed slots: a spill's state stage can no
     // longer starve a seed's restore phase or steal its lease.
     std::optional<qwen3_6::HostStateSlotHandle> l3_state_spill_scratch;
     StateScratchLease l3_state_spill_lease;
-    // Second spill-state scratch pair: the per-prefill seam anchor write no
-    // longer skips when a proactive/owner spill stage holds pair 1 (observed
-    // 2026-11-12: under 4x load the single lease skipped ~44% of eligible
-    // anchor turns, and each skipped anchor cost the next turn a 15-30K
-    // token re-prefill). Each pair is exclusively leased for its whole
-    // D2H+enqueue window, so two writers never share one buffer.
-    std::optional<qwen3_6::HostStateSlotHandle> l3_state_spill_scratch2;
-    StateScratchLease l3_state_spill_lease2;
-    // Producer boundary for the seam state D2H: the anchor bytes are produced
-    // by the chunk's prefill kernels on the compute stream; the copy itself
-    // runs on the transfer stream behind this event instead of draining the
-    // whole compute stream (the old cudaStreamSynchronize(device.stream) here
-    // serialized the boundary behind every in-flight kernel). Boundary-thread
-    // only (the prefill pipe is single-lane), so one reusable event suffices.
-    CudaCompletionEvent seam_d2h_event_;
     std::unique_ptr<LogicalKVPageStore> text_kv_pages;
     std::unique_ptr<KVAddressSpaceStore> text_kv_addresses;
     std::unique_ptr<LogicalKVPageStore> backend_kv_pages;
@@ -870,15 +856,6 @@ public:
     std::chrono::steady_clock::time_point l3_touch_next_{};
     std::uint32_t l3_touch_slot_ = 0;
     std::uint32_t l3_touch_page_ = 0;
-    std::uint64_t l3_touch_passes_ = 0;
-    // Set when the current pass actually touched a chain page. The pass-complete
-    // heartbeat logs only worked passes: with nothing catalogued, the sweep's
-    // 2 ms burst completes dozens of EMPTY passes at one instant and used to
-    // log every one of them — ~15-25K junk lines/day burying the real signals
-    // (observed 2026-11-23: passes #459-#712 all at one timestamp within the
-    // first minute of a boot). Workless passes prove nothing about LRU
-    // freshness, so they stay silent.
-    bool l3_touch_work_ = false;
     // Low-frequency diagnostics (only meaningful with the opt-in env var on):
     // production stays quiet once the watermark state is stable.
     bool proactive_log_pressure_=false;
@@ -1027,11 +1004,9 @@ private:
 
     struct OwnerSpillProgress : OwnerSpillBatch {
         StateScratchLease::Lease state_scratch_lease;
-        StateScratchLease::Lease kv_scratch_lease;
         // Full main/backend chains, endpoint state, seam tails, seam state.
         std::uint8_t stage = 0;
         std::uint32_t page = 0;
-        std::uint32_t batch_page_end = 0;
         bool probed = false;
         bool writing = false;
         bool ready = false;
@@ -1041,7 +1016,6 @@ private:
         LogicalKVPageStore* pinned_store = nullptr;
         std::optional<LogicalKVPageHandle> pinned_page;
         std::span<const std::byte> bytes;
-        bool borrowed_host_state = false;
         std::uint64_t saved = 0, dedup = 0, d2h = 0;
         std::uint64_t dropped = 0;  // store refused the page (full/IO): not persisted
         std::uint64_t state_saved = 0;  // endpoint/seam/anchor state images written
@@ -1066,11 +1040,6 @@ private:
         // Logical handles of the pinned device-resident sources; released once
         // the copy event fires (prepare) or in exceptional teardown.
         std::vector<LogicalKVPageHandle> batch_device_pins;
-
-        [[nodiscard]] bool borrows_owner() const noexcept {
-            return borrowed_host_state || pinned_page || !batch_pages.empty() ||
-                   !batch_device_pins.empty();
-        }
     };
     // Proactive maintenance victim: drives the engine's own resumable owner spill
     // (OwnerSpillProgress) for an inactive private owner, then releases it once the
@@ -1203,14 +1172,59 @@ private:
         // image) and advance the prefill past it. F is in tokens.
         std::optional<std::uint32_t> l3_restore_frontier;
         std::optional<RequestControl::Prefill> staged_prefill;
-        struct SeedResult {
-            bool restored = false;
-            DiskReadResult error = DiskReadResult::Pending;
-            DiskKVKind kind = DiskKVKind::MainKV;
-            DiskKVIdentity identity{};
-        };
-        std::stop_source seed_stop;
-        std::future<SeedResult> seed_result;
+        struct SeedProgress {
+            // Scheduler-only state; accepted CPU reads retain the startup scratch.
+            ReadTicket read;                 // state read, or the AGGREGATE of the KV batch
+            // KV pages read in flight, one ticket each. Submitting a whole
+            // scratch-full per visit (instead of one page) is what keeps a restore
+            // faster than recomputing it: one page per scheduler visit throttled a
+            // 93K-token restore to ~1461 visits (~52s) against ~19s of prefill.
+            // The aggregate in `read` only turns terminal once every part does, so
+            // the single-ticket cancellation contract stays intact - but ONLY if
+            // poll_seed_batch() runs before anything polls `read`.
+            std::vector<ReadTicket> batch;
+            std::vector<DeviceKVPageHandle> batch_destinations;
+            std::uint32_t batch_pages = 0;
+            // Pipelined H2D: pages [0, copied_pages) of the open batch already have
+            // their copy issued on the device stream, issued as soon as each read
+            // completed instead of after the whole batch drains. The batch barrier
+            // used to serialize the H2D behind the slowest of ~128 reads (p90-p99
+            // of a cold QLC volume, 10-100ms) and idled the disk for the copy; the
+            // prefix copy keeps reads in flight continuously.
+            std::uint32_t copied_pages = 0;
+            // A batch stays open while it is being topped up to a full scratch: the
+            // shared bridge queue usually cannot accept all 128 reads at once, and
+            // closing short batches there measured ~700MB/s instead of the path's
+            // ~2.3GB/s. Nothing is polled until the batch is closed (full, family
+            // exhausted, or `topup_visits` reached the give-up bound).
+            bool batch_open = false;
+            std::uint32_t topup_visits = 0;
+            // Restore instrumentation: the request path must show whether the disk
+            // hit actually beat recomputing the same prompt.
+            std::chrono::steady_clock::time_point started{};
+            std::chrono::steady_clock::time_point last_beat{};
+            // Last visit with a read/batch in flight, a submission, or page
+            // progress. The submission-livelock guard measures STAGNATION from
+            // this, not total elapsed: a restore reading its own chain's
+            // in-flight checkpoint legitimately stretches past the queue
+            // deadline while advancing (killing a healthy seed at a
+            // between-batch instant tripped the volume breaker and 503-stormed
+            // every queued request).
+            std::chrono::steady_clock::time_point last_active{};
+            std::uint64_t batches = 0;
+            std::uint32_t max_batch = 0;
+            std::uint32_t pages_read = 0;
+            // Name every refusal site: an unattributed "no restore" costs a rebuild
+            // cycle per hypothesis.
+            const char* reason = "";
+            StateScratchLease::Lease state_scratch_lease;
+            std::uint32_t phase = 0; // state read, main pages, backend pages, state H2D, commit
+            std::uint32_t page = 0;
+            std::size_t state_cursor = 0;
+            bool done = false;
+            bool success = false;
+            bool failing = false; // stop admission, retain scratch until all borrows drain
+        } seed;
         SeedLifecycle seed_lifecycle;
         // Per-transaction prepare state. These used to be single class members;
         // with more than one materialization slot a concurrent reserve would
@@ -1219,8 +1233,6 @@ private:
         std::vector<TokenId> ledger;
         qwen3_6::detail::ResidentPrefixIdentity identity;
         qwen3_6::detail::PrefixShortlistDigests prefix_digests;
-        // Exact disk inputs held until the restore worker has acknowledged all reads.
-        std::array<std::vector<DiskKVIdentity>, 3> l3_read_pins;
         bool state_restored                 = false;
         bool transfer_submitted             = false;
         std::uint8_t transfer_timer_mask    = 0;
@@ -1231,7 +1243,6 @@ private:
         bool cancel_pending                 = false;
         bool prepared                       = false;
         bool terminal                       = false;
-        bool published                      = false;
     };
 
     std::uint64_t next_materialization_id_ = 1;
@@ -1302,6 +1313,7 @@ private:
 
     [[nodiscard]] MaterializationResult
     progress_materialization_transaction(runtime::CancellationFlagView cancellation,
+                                         std::uint32_t decode_ready,
                                          MaterializationTransaction& transaction,
                                          std::uint32_t slot);
     [[nodiscard]] ActiveCaptureResult
@@ -1351,12 +1363,16 @@ private:
                           MaterializationTransaction& transaction);
     void finalize_sequence(std::uint32_t lane, SequenceState& sequence,
                            MaterializationTransaction& transaction);
-    [[nodiscard]] std::uint32_t next_materialization_slot() const noexcept;
-    void start_disk_seed(const SequenceState& sequence, MaterializationTransaction& transaction);
-    bool finish_disk_seed(SequenceState& sequence, MaterializationTransaction& transaction);
+    bool progress_disk_seed(SequenceState& sequence, MaterializationTransaction& transaction,
+                            std::uint32_t decode_ready);
+    // Aggregate the KV batch's part tickets into the single ticket the rest of the
+    // seed contract polls. MUST run before ANY poll of transaction.seed.read: the
+    // aggregate is only advanced here, so a cancellation that polls the aggregate
+    // without this would never observe completion and would hang the transaction.
+    void poll_seed_batch(MaterializationTransaction::SeedProgress& progress,
+                         std::chrono::steady_clock::time_point now) noexcept;
     void start_sequence(std::uint32_t lane, SequenceState& sequence,
                         MaterializationTransaction& transaction);
-    void release_materialization_l3_pins(MaterializationTransaction& transaction) noexcept;
     void release_materialization_staging(MaterializationTransaction& transaction) noexcept;
     [[nodiscard]] runtime::PrefillStepResult
     advance_prefill_raw(std::uint32_t lane, runtime::ExecutionTiming* failed_timing);
@@ -1408,6 +1424,7 @@ public:
     // Read-only admission preparation: run the L3 restore probe once for a
     // pending head while a context transaction holds the admission gate, and
     // cache the frontier on the base plan for inspect_lane to consume.
+    void prime_disk_probe(detail::RequestBasePlanImpl<NINFER_QWEN36_VARIANT>& base);
 
 private:
     [[nodiscard]] std::uint32_t device_kv_prefix_pages(const KVAddressSpaceStore& addresses,
@@ -1513,9 +1530,7 @@ private:
     // Owner-wide spill (the dominant recompute source): called from the
     // release_sequence_kv* paths before the host pages are released. No-op
     // unless --disk-kv-path is set.
-    enum class OwnerReleaseCause { Normal, EngineFailure };
-    void spill_dying_owner_pages(SequenceState& sequence,
-                                OwnerReleaseCause cause = OwnerReleaseCause::Normal);
+    void spill_dying_owner_pages(SequenceState& sequence);
     // L3 (disk) tier — read side: seed this Root request's device KV [0,E)
     [[nodiscard]] PrefillProgress wrap_prefill(std::uint32_t lane, runtime::PrefillStepResult step);
     [[nodiscard]] PendingBatch wrap_pending(std::span<const std::uint32_t> lanes,
@@ -1526,14 +1541,12 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> allocate_continuation_slot() noexcept;
     [[nodiscard]] bool can_release_continuation_slot_strict(std::uint32_t index) const;
     void release_continuation_slot_strict(std::uint32_t index, bool already_spilled = false) noexcept;
-    void release_continuation_slot_best_effort(
-        std::uint32_t index, OwnerReleaseCause cause = OwnerReleaseCause::Normal) noexcept;
+    void release_continuation_slot_best_effort(std::uint32_t index) noexcept;
     void retire_continuation_slot(std::uint32_t index) noexcept;
     void clear_execution_failure_lanes(std::span<const std::uint32_t> lanes) noexcept;
     [[nodiscard]] bool can_clear_lane_strict(const SequenceState& sequence) const;
     [[nodiscard]] bool clear_lane_strict(SequenceState& sequence, RequestControl& request) noexcept;
-    void clear_lane_best_effort(SequenceState& sequence, RequestControl& request,
-                                OwnerReleaseCause cause = OwnerReleaseCause::Normal) noexcept;
+    void clear_lane_best_effort(SequenceState& sequence, RequestControl& request) noexcept;
     void ordered_reset(SequenceState& sequence);
     [[nodiscard]] StateImageSelectors state_selectors(const SequenceState& sequence) const;
     [[nodiscard]] std::uint32_t state_footprint(const SequenceState& sequence) const noexcept;
@@ -1625,8 +1638,7 @@ private:
     void release_sequence_growth_entitlement(SequenceState& sequence) noexcept;
     void release_active_sequence_kv_strict(SequenceState& sequence) noexcept;
     void release_sequence_kv_strict(SequenceState& sequence, bool already_spilled = false) noexcept;
-    void release_sequence_kv(SequenceState& sequence,
-                             OwnerReleaseCause cause = OwnerReleaseCause::Normal) noexcept;
+    void release_sequence_kv(SequenceState& sequence) noexcept;
     void commit_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                             std::uint32_t backend_tokens = 0);
     [[nodiscard]] qwen3_6::PagedKVCache* backend_kv_cache() noexcept;

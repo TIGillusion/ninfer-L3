@@ -1,10 +1,5 @@
 #pragma once
 
-#ifdef _WIN32
-// NVTX's Windows path calls _wgetenv, which needs <stdlib.h> visible first
-// (the nvtx3 header assumes an already-included CRT stdlib).
-#include <cstdlib>
-#endif
 #include <nvtx3/nvToolsExt.h>
 
 #include <array>

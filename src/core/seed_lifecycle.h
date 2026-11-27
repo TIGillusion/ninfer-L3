@@ -17,11 +17,9 @@ public:
         phase_ = Phase::Prepared;
     }
     bool is_prepared() const noexcept { return phase_ == Phase::Prepared; }
-    bool cancel_and_drained(const ReadTicket& read,
-                            const ReadTicket& state_read = {}) noexcept {
+    bool cancel_and_drained(const ReadTicket& read) noexcept {
         cancelled_ = true;
-        return (!read || DiskKVBridge::poll(read) != DiskReadResult::Pending) &&
-               (!state_read || DiskKVBridge::poll(state_read) != DiskReadResult::Pending);
+        return !read || DiskKVBridge::poll(read) != DiskReadResult::Pending;
     }
     void finalize() {
         if (phase_ != Phase::Prepared || cancelled_) {
@@ -29,10 +27,8 @@ public:
         }
         phase_ = Phase::Finalized;
     }
-    void abort(const ReadTicket& read, const ReadTicket& state_read = {}) {
-        if (!cancel_and_drained(read, state_read)) {
-            throw std::logic_error("seed abort before read drain");
-        }
+    void abort(const ReadTicket& read) {
+        if (!cancel_and_drained(read)) { throw std::logic_error("seed abort before read drain"); }
         if (phase_ == Phase::Finalized) { throw std::logic_error("seed abort after publication"); }
         phase_ = Phase::Aborted;
     }

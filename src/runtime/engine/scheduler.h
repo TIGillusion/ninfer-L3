@@ -129,11 +129,11 @@ public:
         }
     };
 
-    struct CommittedAdmissionSet {
-        std::array<CommittedAdmissionSnapshot, kMaximumConcurrency> requests{};
+    struct ActiveAdmissionSet {
+        std::array<ActiveAdmissionSnapshot, kMaximumConcurrency> requests{};
         std::size_t size = 0;
 
-        [[nodiscard]] std::span<const CommittedAdmissionSnapshot> span() const noexcept {
+        [[nodiscard]] std::span<const ActiveAdmissionSnapshot> span() const noexcept {
             return {requests.data(), size};
         }
     };
@@ -202,29 +202,23 @@ public:
         return membership;
     }
 
-    template <class Slots, class Materializations>
-    [[nodiscard]] CommittedAdmissionSet committed_admission_set(
-        const Slots& slots, const Materializations& materializing,
-        std::uint32_t max_concurrency) const {
-        CommittedAdmissionSet committed;
-        const auto append = [&](const Request& request, LaneId lane) {
-            if (lane.value >= max_concurrency || committed.size == committed.requests.size()) {
-                throw std::logic_error("committed admission exceeds startup concurrency");
-            }
-            committed.requests[committed.size++] = CommittedAdmissionSnapshot{
-                .request_id     = request.id,
-                .backfill_epoch = request.backfill_epoch,
-                .backfill_class = request.backfill_class,
-                .lane           = lane,
-            };
-        };
+    template <class Slots>
+    [[nodiscard]] ActiveAdmissionSet active_admission_set(const Slots& slots,
+                                                          std::uint32_t max_concurrency) const {
+        ActiveAdmissionSet active;
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-            if (slots[lane] != nullptr) { append(*slots[lane], LaneId{lane}); }
+            const auto& request = slots[lane];
+            if (request == nullptr) { continue; }
+            if (request->remaining_service_work == 0) {
+                throw std::logic_error("active request has no admission accounting");
+            }
+            active.requests[active.size++] = ActiveAdmissionSnapshot{
+                .request_id     = request->id,
+                .backfill_epoch = request->backfill_epoch,
+                .backfill_class = request->backfill_class,
+            };
         }
-        for (const auto& record : materializing) {
-            if (record) { append(*record->request, record->destination); }
-        }
-        return committed;
+        return active;
     }
 
     static void consume_service_work(Request& request, std::uint64_t work) {
@@ -304,7 +298,7 @@ public:
     }
 
     [[nodiscard]] bool protect_blocked_head(std::uint64_t request_id,
-                                            std::span<const CommittedAdmissionSnapshot> active,
+                                            std::span<const ActiveAdmissionSnapshot> active,
                                             ProgramResourceRevision resource_revision) {
         if (!fifo_head_id_ || *fifo_head_id_ != request_id) {
             throw std::logic_error("blocked admission does not match the observed FIFO head");
@@ -322,7 +316,7 @@ public:
 
     [[nodiscard]] std::optional<AdmissionGrant>
     qualify_backfill(std::uint64_t request_id, std::uint64_t service_work_quanta,
-                     std::span<const CommittedAdmissionSnapshot> active,
+                     std::span<const ActiveAdmissionSnapshot> active,
                      ProgramResourceRevision program_proof_revision) const {
         if (!fifo_head_id_ || !protection_ || protection_->head_request_id != *fifo_head_id_) {
             throw std::logic_error("backfill qualification has no open protected head");
