@@ -807,7 +807,7 @@ Pass `--api-key VALUE` to require the same value as an OpenAI bearer token or An
 
 ```bash
 curl http://127.0.0.1:8080/v1/models \
-  -H "Authorization: Bearer ${NINFER_API_KEY}"
+  -H 'Authorization: Bearer local-secret'
 ```
 
 `--cors` adds permissive browser CORS headers. It is disabled by default.

@@ -448,6 +448,7 @@ hypothetical state =
     with all unprotected inactive cache releasable
 ```
 
+所有同纪元借用者均计入完整资源预留，正在物化的借用者同样计入。
 只有该完整状态可行，borrower 才具有 persistent-safe backfill 资格。证明与 `resource_revision` 绑定，
 不使用 borrower 或 donor 的预计完成时间。
 
@@ -469,7 +470,9 @@ ResourceManager 为已选 request 建立有界 candidate 集合：
 并产生一个 `AdmissionCandidate`。Candidate 固定 source、destination、prompt 和 request work，但不提前
 决定 Move/Fork、victims 或最终 placements。
 
-Root 始终存在。它不复用 continuation state，代表从 prompt 开始正常 prefill。
+Root 始终存在。它可以从零开始 prefill，也可以先从磁盘恢复一段前缀。盘锚点必须有状态图和
+连续的主 KV 页，MTP 还要求后端 KV 页连续。预留阶段保护实际恢复所需的三类磁盘输入。
+规划器比较盘读取成本和各内存候选的剩余 prefill 成本，再选择物化路径。
 
 ### 7.2 Shared publication candidate
 
@@ -848,6 +851,9 @@ mutation 是否已发布的执行事实，用于形成 absolute result；这些�
 `CopyPreparation` 直接进入 `CopyPublication`。Cancellation 只在稳定 phase boundary 采用，已发布的 Host
 release 或 victim eviction 通过绝对 `ResourceResult` 报告。
 
+后台落盘取消后停止提交新操作。仍借用当前 source 或 victim 的 CUDA copy 或磁盘写入完成后，物化才修改该 owner；
+只持有独立 staging buffer 的写入可继续与物化并行。
+
 同一时间至多一个 global resource transition。既有 active execution 只有在使用自身既有 reservation、
 且不触碰 transaction mappings 时才能与 transfer 交错。
 
@@ -873,7 +879,8 @@ catalog mutation 前失败。ResourceManager 在 start 前已预留 adoption sto
 Publication 前的 cancellation 或执行失败可以得到 request-local abort，只要 Program 仍能形成稳定物理状态。
 Abort 保证：
 
-- selected source 仍有效；
+- 每个 source 和 victim 都有明确终态。已进入 destructive activation 且被释放的 private source
+  从 catalog 和 session 绑定中移除，后续请求可以重新选择可恢复的前缀；
 - target 没有半 Active 或半 published checkpoint；
 - unused destinations、reservations 和 pins 已释放；
 - 已安全完成的 victim demotion/deletion 被明确记录在 `ResourceResult` 中。

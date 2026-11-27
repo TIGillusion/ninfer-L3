@@ -98,6 +98,7 @@ materialization_machine_work(const ResourceCandidateState& candidate,
         .optimistic_candidate_transfers = optimistic_request.work,
         .remaining_prefill_work         = candidate.remaining_prefill_work,
         .reused_prompt_tokens           = candidate.summary.reusable_prompt_tokens,
+        .disk_restore_bytes             = candidate.disk_restore_bytes,
     };
 }
 
@@ -179,8 +180,7 @@ inline PressurePlanningSessionImpl<NINFER_QWEN36_VARIANT>::PressurePlanningSessi
     if (physical_candidates.empty() ||
         physical_candidates.size() != admission_candidate_ids.size() ||
         private_owners.size() != private_owner_ids.size() ||
-        shared_owners.size() != shared_owner_ids.size() || owner.has_context_transaction() ||
-        owner.pending_transaction_ || owner.pressure_planning_active_) {
+        shared_owners.size() != shared_owner_ids.size() || !owner.pressure_planning_startable()) {
         throw std::logic_error("pressure planning session cannot start in the current state");
     }
 

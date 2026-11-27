@@ -748,6 +748,7 @@ struct ActiveCaptureResult {
 
 template <class Variant>
 struct StartResult {
+    runtime::BeginSummary begin;
     SequenceHandle<Variant> sequence;
 };
 
@@ -766,7 +767,8 @@ struct MaterializationSharedVictimResult {
 };
 
 struct MaterializationSourceResult {
-    runtime::PrivateSourceMode mode = runtime::PrivateSourceMode::Retain;
+    runtime::MaterializationSourceDisposition disposition =
+        runtime::MaterializationSourceDisposition::Retained;
     std::optional<ContinuationSummary> final_summary;
 };
 
@@ -880,23 +882,20 @@ public:
     [[nodiscard]] std::optional<PersistentBackfillProof<Variant>>
     prove_persistent_backfill(const RequestBasePlan<Variant>& blocked_head,
                               const ResourcePlan<Variant>& candidate,
-                              std::span<const SequenceHandle<Variant>> persistent_borrowers) const;
+                              std::span<const runtime::LaneId> persistent_borrowers) const;
     [[nodiscard]] ContextTransactionProgress<Variant>
-    progress_context_transaction(runtime::CancellationFlagView cancellation,
-                                 std::uint32_t decode_ready);
-    // Read-only admission preparation: run the L3 restore probe once for the
-    // base plan and cache the frontier, so the pending head does not re-run it
-    // behind the current transaction. Pure function of the prompt digests and
-    // the disk index; safe to call concurrently with any transaction.
-    void prime_disk_probe(RequestBasePlan<Variant>& base);
+    progress_context_transaction(runtime::CancellationFlagView cancellation);
     // Write-side layering: whether turn-end L3 checkpoints may run (host-tier
     // watermark), and the context size below which nothing is persisted.
     [[nodiscard]] bool host_kv_checkpoint_allowed() const noexcept;
     [[nodiscard]] std::uint32_t min_persist_tokens() const noexcept;
     void finalize_context_transaction() noexcept;
     [[nodiscard]] bool has_context_transaction() const noexcept;
-    // Two materialization slots: true when one is free (captures aside).
-    [[nodiscard]] bool materialization_slot_free() const noexcept;
+    // Mirrors the pressure-planning session constructor's refusal conditions.
+    // Admissions pre-check this before paying the per-candidate inspection.
+    [[nodiscard]] bool pressure_planning_startable() const noexcept;
+    // A free slot can be reserved while existing slots own only seed transfers.
+    [[nodiscard]] bool materialization_reservable() const noexcept;
     [[nodiscard]] std::uint32_t free_materialization_slot() const noexcept;
     // Destination lane of the slot the next progress call advances.
     [[nodiscard]] std::uint32_t next_materialization_destination() const noexcept;

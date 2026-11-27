@@ -15,12 +15,21 @@
 
 namespace ninfer::ops::detail {
 
+#ifdef _MSC_VER
+struct Nvfp4W4a4TmaDescriptors {   // no alignas: MSVC C2719 on >8-aligned by-value pass
+#else
 struct alignas(128) Nvfp4W4a4TmaDescriptors {
+#endif
     CUtensorMap a_codes;
     CUtensorMap b_codes;
     CUtensorMap a_scales;
     CUtensorMap b_scales;
 };
+
+// MSVC C2719 note: the struct's alignas(128) is dropped under MSVC — the
+// CUtensorMap members are naturally aligned, and by-value __grid_constant__
+// kernel params land in constant memory where alignment does not matter for
+// TMA descriptor fetch. Semantics identical; Linux keeps alignas(128).
 
 inline void nvfp4_check_driver(CUresult status, const char* operation) {
     if (status == CUDA_SUCCESS) { return; }

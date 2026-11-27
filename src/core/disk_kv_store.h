@@ -66,7 +66,11 @@ struct DiskKVIdentityHash {
     }
 };
 
-enum class DiskReadResult { Pending, Success, Missing, BadHeader, BadIdentity, BadCRC, BadSize, IOFailure, Disabled };
+// QueueDeadline is produced ONLY by the bridge's queue-side v2 deadline
+// (aged past the deadline with zero completions since submit = workers
+// wedged). It is distinct from IOFailure so a real worker-side read failure
+// (missing/corrupt/IO) is never misattributed to a wedged queue in forensics.
+enum class DiskReadResult { Pending, Success, Missing, BadHeader, BadIdentity, BadCRC, BadSize, IOFailure, Disabled, QueueDeadline };
 
 class DiskKVStore {
 public:
@@ -99,16 +103,60 @@ public:
     [[nodiscard]] const std::string& path() const noexcept { return opts_.path; }
     [[nodiscard]] bool            index_rebuilt_from_scan() const noexcept { return rebuilt_from_scan_; }
 
+    /** A page evicted during an upsert. The identity enables PAIR eviction:
+     *  a KV page lives as (MainKV, BackendKV) under the same identity, and
+     *  evicting one side must evict the other (DiskKVBridge::evict_pairs) —
+     *  an orphan is dead bytes plus an independent hole process on chains
+     *  that must both stay contiguous for a restore at depth E. */
+    struct EvictedPage {
+        DiskKVIdentity id;
+        std::uint32_t slot = 0;
+    };
+
     /** Insert (or refresh) the page. When the store is full, evicts the
      *  LRU page first (its id reported via `evicted`, may be null).
      *  Returns false only when the store is full and no slot was evictable. */
+    /** Submit-time read pin: pin the page BEFORE the read job is queued, so a
+     *  concurrent bulk eviction can never steal it between submission and
+     *  worker pickup (observed 2026-11-17: watermark refills evicted pages the
+     *  seed had authorized, 14 seeds/night failed to full recompute). False =
+     *  not indexed (honest miss). Counter-based: nested with read_page_result's
+     *  own pin is safe; unpin_read must be called once when the read settles. */
+    bool pin_read(const DiskKVIdentity& id) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = index_.find(id);
+        if (it == index_.end()) { return false; }
+        if (it->second < readers_.size()) { ++readers_[it->second]; }
+        return true;
+    }
+    void unpin_read(const DiskKVIdentity& id) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = index_.find(id);
+        if (it != index_.end() && it->second < readers_.size() && readers_[it->second] != 0) {
+            --readers_[it->second];
+        }
+    }
     bool upsert_page(const DiskKVIdentity& id, std::span<const std::byte> bytes,
-                     std::vector<std::uint32_t>* evicted = nullptr);
+                     std::vector<EvictedPage>* evicted = nullptr);
+
+    /** Evict several identities in one pass (single index flush). Skips
+     *  protected and mid-read pages, mirroring evict(). */
+    void evict_identities(const std::vector<DiskKVIdentity>& ids);
 
     /** Read the page into `dst` (slot_size bytes). Identity + CRC verified;
      *  refreshes the LRU timestamp. */
     bool read_page(const DiskKVIdentity& id, std::span<std::byte> dst);
     DiskReadResult read_page_result(const DiskKVIdentity& id, std::span<std::byte> dst);
+
+    /** Self-heal: erase an indexed-but-unreadable row regardless of identity
+     *  protection (an unreadable protected page protects nothing). Skips
+     *  while another reader holds the slot; that reader fails the same read
+     *  and drops on its own exit, so the last pin-holder out drops. The next
+     *  probe rejects at this frontier and the next spill rewrites the
+     *  identity instead of skipping it as "already restorable" — the loop
+     *  breaker for the torn-page every-round-full-recompute shape
+     *  (observed 2026-11-21). Returns true when a row was erased. */
+    bool heal_drop(const DiskKVIdentity& id);
 
     /** Presence check (cheap; no data read, no LRU refresh). */
     [[nodiscard]] bool contains(const DiskKVIdentity& id) const;
@@ -123,6 +171,12 @@ public:
      *  order until the first sweep — harmless. */
     bool touch_lru(const DiskKVIdentity& id);
 
+    /** Batch presence + in-memory LRU refresh under a single store lock.
+     *  Appends indices of identities NOT currently indexed to `missing` and
+     *  returns the number of present hits. Pure RAM (~50 ns/entry, no I/O). */
+    std::size_t touch_batch_lru(std::span<const DiskKVIdentity> ids,
+                                std::vector<std::size_t>& missing);
+
     /** Evict a specific page (if it currently holds `id`). */
     bool evict(const DiskKVIdentity& id);
 
@@ -136,6 +190,21 @@ public:
 
     /** Slot indices currently live (diagnostics). */
     [[nodiscard]] std::vector<std::uint32_t> live_slot_list() const;
+
+    /** Capacity accounting snapshot (diagnostics). `pinned` counts slots held
+     *  by readers_/pins, `protected_n` the identities under a maintenance
+     *  protection lease, `lru` the eviction candidates. A saturated family
+     *  that cannot evict is always explained by pinned+protected covering the
+     *  live set; this names which one grows. */
+    struct DebugCounts {
+        std::uint32_t max_slots = 0;
+        std::size_t   live      = 0;
+        std::size_t   free_slots = 0;
+        std::size_t   pinned    = 0;
+        std::size_t   protected_n = 0;
+        std::size_t   lru       = 0;
+    };
+    [[nodiscard]] DebugCounts debug_counts() const;
 
     /** Publish pending LRU/index changes (batch/idle/shutdown barrier).
      *  Atomic replacement, NOT an fsync/power-loss durability barrier. */
@@ -189,9 +258,10 @@ private:
     [[nodiscard]] std::size_t data_bytes() const noexcept;
     [[nodiscard]] std::size_t trailer_off() const noexcept;
     [[nodiscard]] std::size_t page_off(std::uint32_t slot) const noexcept;
-    [[nodiscard]] Header* slot_hdr(std::uint32_t slot) const;
+    /** Startup-only: rebuild_from_scan reads headers through the mapping.
+     *  Runtime paths must use slot_ids_ / pwrite instead (see
+     *  invalidate_slot_header). */
     [[nodiscard]] const Header* slot_hdr_c(std::uint32_t slot) const;
-    [[nodiscard]] bool identity_matches(const Header& h, const DiskKVIdentity& id) const;
 
     void create_fresh();
     bool load_index();                    // fast path; false -> caller rebuilds
@@ -202,16 +272,24 @@ private:
     void serialize_index_unlocked(std::string& blob);
     [[nodiscard]] bool write_index_blob(const std::string& blob);
     std::uint64_t bump_clock() noexcept;
-    void zero_slot(std::uint32_t slot);
-    void record_live(const DiskKVIdentity& id, std::uint32_t slot, std::uint64_t last_used);
+    /** Header I/O for the recycled/stamped slot, via pwrite OUTSIDE mu_ (same
+     *  discipline as the payload path). Touching the mmap header inside a mu_
+     *  section fault-storms when the guest page cache has been trimmed: the
+     *  headers sit 1.8MB apart across a store far larger than VM memory, so a
+     *  bulk eviction held mu_ for 17-67s while every probe/read/write queued
+     *  behind it (observed: [admit] SLOW inspect_head=14-49s ending exactly at
+     *  the "free pool refill evicted=4144" line; [l3-stall] admission /
+     *  prefill_step boundary freezes). */
+    bool pwrite_full(const std::byte* data, std::size_t bytes, std::int64_t off);
+    void record_live(const DiskKVIdentity& id, std::uint32_t crc, std::uint32_t slot,
+                     std::uint64_t last_used);
     void lru_insert(std::uint32_t slot, std::uint64_t last_used);
     void lru_erase(std::uint32_t slot) noexcept;
     void release_slot(std::uint32_t slot);
-    struct EvictedPage {
-        DiskKVIdentity id;
-        std::uint32_t slot;
-    };
-    /** LRU core: evict the lowest-last_used live slot. Caller holds mu_. */
+    /** LRU core: evict the lowest-last_used live slot. Pure in-memory: the
+     *  victim identity and CRC come from slot_ids_, never from the mmap
+     *  header (see invalidate_slot_header for the fault-storm history).
+     *  Caller holds mu_. */
     std::optional<EvictedPage> evict_one_lru();
 
     mutable std::mutex mu_;
@@ -222,6 +300,17 @@ private:
     // while holding mu_ for minutes once the store was full.
     std::map<std::uint64_t, std::uint32_t> lru_;
     std::unordered_map<std::uint32_t, std::map<std::uint64_t, std::uint32_t>::iterator> lru_slot_;
+    // Wall-clock last-touch per slot (steady ns). The logical LRU stamp ranks
+    // victims, but a page may be too YOUNG to sacrifice at all: an agent
+    // session's chain whose continuation was reaped during a tool-call gap
+    // has no sweep to protect it, and LRU-under-capacity ate exactly those
+    // chains (observed 2026-11-15: resuming sessions recomputed 40-130K
+    // tokens because their disk chain had aged out). NINFER_L3_EVICTION_GRACE_S
+    // (0 = off) shields recently-touched pages from eviction unless the scan
+    // bound finds nothing older.
+    std::vector<std::int64_t> slot_touch_ns_;
+    [[nodiscard]] static std::int64_t eviction_grace_ns() noexcept;
+    void stamp_slot_wall(std::uint32_t slot) noexcept;
     // Short-TTL cache of live_identities(): the admission probe calls it
     // thousands of times per second while a transaction stalls, and the full
     // index copy under mu_ starved the bridge workers' mu2 sections
@@ -250,6 +339,15 @@ private:
     mutable std::mutex index_io_mu_;
 
     std::unordered_map<DiskKVIdentity, std::uint32_t, DiskKVIdentityHash> index_;
+    // Slot -> (identity, data CRC), the in-memory source of truth (protected by
+    // mu_). Populated at open (load_index/rebuild_from_scan already validate
+    // each header) and at every publish; eviction and the read path consume it
+    // instead of touching the mmap header, so no mu_ section ever faults.
+    struct SlotMeta {
+        DiskKVIdentity id;
+        std::uint32_t crc = 0;
+    };
+    std::unordered_map<std::uint32_t, SlotMeta> slot_ids_;
     // Per-slot in-flight READ count (protected by mu_). Read payloads are
     // CRC-checked and copied OUTSIDE mu_: holding the lock across 1.18MB of
     // CRC+memcpy serialized every reader at ~1.2 ms/page (~980MB/s), while the
@@ -264,6 +362,15 @@ private:
     // of capacity (target = 2x).
     std::uint32_t free_pool_low_    = 0;
     std::uint32_t free_pool_target_ = 0;
+    // Occupancy watermark pair (user-directed 2026-11-12): when the inline
+    // refill runs while occupancy still sits above HIGH, bulk-evict down to
+    // LOW in the same pass. The pool refill alone pins occupancy at ~95-97%
+    // (three families all measured there), so every write re-triggers
+    // eviction churn; the watermark pair makes eviction a rare bulk event
+    // and leaves the pool deep for thousands of writes. Env-gated, 0 = off:
+    // NINFER_L3_HIGH_WM_PCT / NINFER_L3_LOW_WM_PCT (percent of max_slots).
+    std::uint32_t high_wm_slots_ = 0;
+    std::uint32_t low_wm_slots_  = 0;
 };
 
 } // namespace ninfer

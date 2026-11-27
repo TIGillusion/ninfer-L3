@@ -666,7 +666,29 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         // this a pure degradation when a caller rewrites history.
         rendered.append_template("<|im_start|>assistant\n");
         add_rewrite_execution_boundary();
-        if (rewrite_checkpoint && rewrite_checkpoint->offset < generation_begin) {
+        // Plain requests (no client-authored rewrite checkpoint) previously got
+        // NO disk seam at all: their page chain persisted via the owner spill,
+        // but the prefill-time state anchor requires this boundary, so the seam
+        // STATE image never landed — the restore's state gate could never pass
+        // and identical follow-ups recomputed from zero forever, at any size
+        // above the persistence floor (observed 2026-11-23 01:33: an
+        // 11,074-token repeat request cached 0 on every round, 3-4x slower
+        // than its own first round, while its page chain sat fully on disk).
+        // The opener position is deterministic in the successor's
+        // serialization, so anchor there for every request. Repeat renders of
+        // the same prompt dedup (contains -> touch), and the persistence floor
+        // still keeps tiny contexts out of the disk tier.
+        //
+        // `<=` is load-bearing: a plain request (no client rewrite checkpoint,
+        // thinking disabled) gets its rolling TurnClosure checkpoint set AT
+        // generation_begin just above, so the strict `<` this condition used to
+        // carry skipped exactly those requests — the preopener never fired, no
+        // seam state image was ever written, and every plain session needed two
+        // full rounds (probe anchor on round 2) before its first disk restore
+        // (observed 2026-11-26 02:35: an 8,795-token identical repeat cached 0
+        // on both rounds). The tool-loop case (offset < generation_begin) keeps
+        // its existing behaviour.
+        if (!rewrite_checkpoint || rewrite_checkpoint->offset <= generation_begin) {
             pre_opener_boundary = rendered.size();
         }
         if (options.enable_thinking) {

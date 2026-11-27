@@ -42,6 +42,9 @@ bool ProgramImplCore::proactive_begin(const ContinuationHandle& owner) {
     if (!valid_continuation(owner)) return fail("invalid-owner");
     if (has_unsettled_state_fork()) return fail("state-fork");
     const auto index=ContractAccess::index(owner);
+    if (materialization_pins(index, ContractAccess::epoch(owner))) {
+        return fail("owner-in-open-transaction");
+    }
     auto& sequence=continuation_states[index];
     if (!can_release_continuation_slot_strict(index)) return fail("not-releasable");
     if (!sequence.shared_prefix_references.empty()) return fail("shares-prefix");
@@ -80,6 +83,9 @@ bool ProgramImplCore::proactive_begin_checkpoint(const ContinuationHandle& owner
     if (!valid_continuation(owner)) return fail("invalid-owner");
     if (has_unsettled_state_fork()) return fail("state-fork");
     const auto index=ContractAccess::index(owner);
+    if (materialization_pins(index, ContractAccess::epoch(owner))) {
+        return fail("owner-in-open-transaction");
+    }
     auto& sequence=continuation_states[index];
     // No watermark here (a checkpoint is exactly the zero-pressure path) and no
     // strict-releasable gate (nothing gets released). But a checkpoint exists to
@@ -109,6 +115,14 @@ void ProgramImplCore::pump_retired_proactive() noexcept {
     // inline on the boundary thread. Settled entries clean up instantly.
     for (std::size_t i = 0; i < retired_proactive_.size();) {
         auto& spill = retired_proactive_[i]->spill;
+        if (spill.copy_done && !spill.copy_done->ready()) { ++i; continue; }
+        // The completed copy owns its staging bytes independently of the
+        // Device pages, even if unrelated Host write borrows are still live.
+        for (const auto& page : spill.batch_device_pins) {
+            spill.pinned_store->unpin_source(page);
+        }
+        spill.batch_device_pins.clear();
+        spill.batch_physical.clear();
         bool settled = !spill.probe || DiskKVBridge::poll(spill.probe);
         for (const auto& t : spill.batch_tickets) {
             if (t && DiskKVBridge::poll(t) == SpillStatus::Pending) { settled = false; break; }
@@ -164,19 +178,7 @@ int ProgramImplCore::proactive_tick(const ContinuationHandle& owner) noexcept {
         // With two materialization slots the guard scans both: an
         // open seed whose source (or a victim) is THIS owner still pins its
         // pages, so the spill backs off exactly as the single-slot version did.
-        bool owner_pinned_by_seed = false;
-        for (std::uint32_t slot = 0; slot < materializations_.size(); ++slot) {
-            if (!materialization_open_[slot]) { continue; }
-            const MaterializationTransaction& transaction = *materializations_[slot];
-            if ((transaction.has_source && transaction.source_index == work.index) ||
-                std::find(transaction.victim_indices.begin(),
-                          transaction.victim_indices.end(),
-                          work.index) != transaction.victim_indices.end()) {
-                owner_pinned_by_seed = true;
-                break;
-            }
-        }
-        if (owner_pinned_by_seed) {
+        if (materialization_pins(work.index, work.generation)) {
             proactive_begin_fail_ = "owner-in-open-transaction";
             proactive_cancel();
             return -1;

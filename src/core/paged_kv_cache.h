@@ -238,6 +238,12 @@ public:
     void copy_from_host(HostKVAllocationConstView source,
                         std::span<const DeviceKVPageHandle> destination,
                         cudaStream_t stream = nullptr) const;
+    // Validate on the pool's owner thread. The transfer thread may then use
+    // the immutable handles until the owner releases their page leases.
+    void validate_restore_destination(std::span<const DeviceKVPageHandle> destination) const;
+    void copy_from_host_to_reserved_pages(HostKVAllocationConstView source,
+                                          std::span<const DeviceKVPageHandle> destination,
+                                          cudaStream_t stream) const;
 
 private:
     friend class DeviceKVPageLease;

@@ -661,11 +661,22 @@ bool DeviceKVPagePool::spill_copy_to_host(std::span<const DeviceKVPageHandle> so
 void DeviceKVPagePool::copy_from_host(HostKVAllocationConstView source,
                                       std::span<const DeviceKVPageHandle> destination,
                                       cudaStream_t stream) const {
+    validate_restore_destination(destination);
+    copy_from_host_to_reserved_pages(source, destination, stream);
+}
+
+void DeviceKVPagePool::validate_restore_destination(
+    std::span<const DeviceKVPageHandle> destination) const {
+    validate_distinct_pages(destination, "Paged KV H2D destination contains duplicate pages");
+}
+
+void DeviceKVPagePool::copy_from_host_to_reserved_pages(
+    HostKVAllocationConstView source, std::span<const DeviceKVPageHandle> destination,
+    cudaStream_t stream) const {
     if (!source.valid() || source.page_count() != destination.size() ||
         source.layout().geometry != geometry()) {
         throw std::invalid_argument("Paged KV H2D geometry or extent is inconsistent");
     }
-    validate_distinct_pages(destination, "Paged KV H2D destination contains duplicate pages");
 
     const HostKVPageLayout& host = source.layout();
     std::size_t begin            = 0;

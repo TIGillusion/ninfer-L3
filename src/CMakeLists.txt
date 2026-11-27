@@ -7,9 +7,18 @@ function(ninfer_internal_includes target)
 endfunction()
 
 function(ninfer_cuda_archive target)
-  set_target_properties(${target} PROPERTIES
-    CUDA_SEPARABLE_COMPILATION ON
-    CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+  if(NINFER_WINDOWS_PORT)
+    # llama.cpp-style self-contained TUs: kernels and their launches live in
+    # the same translation unit, no rdc, no nvlink pass — sidesteps the
+    # MSVC device-name decoration mismatch ("Entry function not found").
+    set_target_properties(${target} PROPERTIES
+      CUDA_SEPARABLE_COMPILATION OFF
+      CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
+  else()
+    set_target_properties(${target} PROPERTIES
+      CUDA_SEPARABLE_COMPILATION ON
+      CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+  endif()
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 endfunction()
 
@@ -286,16 +295,31 @@ add_library(ninfer_text STATIC
   text/unicode.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c)
 ninfer_internal_includes(ninfer_text)
+if(MSVC)
+  # utf8proc.h defaults to __declspec(dllimport) on _WIN32 without a shared
+  # build; this is a static build — suppress the attribute.
+  target_compile_definitions(ninfer_text PRIVATE UTF8PROC_STATIC)
+endif()
 
-add_library(ninfer_media_decode STATIC
-  media/decode/decode.cpp)
-ninfer_internal_includes(ninfer_media_decode)
-target_link_libraries(ninfer_media_decode PRIVATE PkgConfig::FFMPEG)
+if(NINFER_WINDOWS_PORT)
+  # Real FFmpeg decode on Windows too: conda-toolchain import libs (see the
+  # root CMakeLists PkgConfig::FFMPEG definition). No second decode path.
+  add_library(ninfer_media_decode STATIC media/decode/decode.cpp)
+  ninfer_internal_includes(ninfer_media_decode)
+  target_link_libraries(ninfer_media_decode PRIVATE PkgConfig::FFMPEG)
+else()
+  add_library(ninfer_media_decode STATIC media/decode/decode.cpp)
+  ninfer_internal_includes(ninfer_media_decode)
+  target_link_libraries(ninfer_media_decode PRIVATE PkgConfig::FFMPEG)
+endif()
 
-if(NINFER_BUILD_MEDIA_ACQUIRE)
-  # Product-only path/data/HTTP acquisition. No target package links this library.
-  add_library(ninfer_media_acquire STATIC
-    product/media_acquire/acquire.cpp)
+if(NINFER_WINDOWS_PORT)
+  # Real libcurl acquire on Windows too (conda libcurl dev package).
+  add_library(ninfer_media_acquire STATIC product/media_acquire/acquire.cpp)
+  ninfer_internal_includes(ninfer_media_acquire)
+  target_link_libraries(ninfer_media_acquire PRIVATE PkgConfig::LIBCURL ws2_32)
+else()
+  add_library(ninfer_media_acquire STATIC product/media_acquire/acquire.cpp)
   ninfer_internal_includes(ninfer_media_acquire)
   target_link_libraries(ninfer_media_acquire PRIVATE PkgConfig::LIBCURL)
 endif()

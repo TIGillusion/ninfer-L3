@@ -69,7 +69,7 @@ bool throws_logic(Function&& function) {
 } // namespace
 
 int main() {
-    using ninfer::runtime::ActiveAdmissionSnapshot;
+    using ninfer::runtime::CommittedAdmissionSnapshot;
     using ninfer::runtime::BackfillClass;
     using ninfer::runtime::ProgramResourceRevision;
     using Scheduler     = ninfer::runtime::Scheduler<SchedulerRequest>;
@@ -78,9 +78,9 @@ int main() {
     };
 
     int failures = 0;
-    const std::array<ActiveAdmissionSnapshot, 2> incumbents{
-        ActiveAdmissionSnapshot{.request_id = 1},
-        ActiveAdmissionSnapshot{.request_id = 2},
+    const std::array<CommittedAdmissionSnapshot, 2> incumbents{
+        CommittedAdmissionSnapshot{.request_id = 1},
+        CommittedAdmissionSnapshot{.request_id = 2},
     };
 
     auto protection = ninfer::runtime::make_admission_protection(7, 10, revision(31), incumbents);
@@ -97,10 +97,10 @@ int main() {
                                                                           incumbents, revision(30)),
                       "stale Program proof authorized persistent backfill");
 
-    const std::array<ActiveAdmissionSnapshot, 3> with_borrower{
+    const std::array<CommittedAdmissionSnapshot, 3> with_borrower{
         incumbents[0],
         incumbents[1],
-        ActiveAdmissionSnapshot{
+        CommittedAdmissionSnapshot{
             .request_id     = 11,
             .backfill_epoch = 7,
             .backfill_class = BackfillClass::Persistent,
@@ -112,15 +112,15 @@ int main() {
                               protection, 12, with_borrower, revision(32)),
                       "revision rebind changed the frozen donor partition");
 
-    const std::array<ActiveAdmissionSnapshot, 1> borrower_only{with_borrower[2]};
+    const std::array<CommittedAdmissionSnapshot, 1> borrower_only{with_borrower[2]};
     ninfer::runtime::rebind_admission_protection(protection, borrower_only, revision(33));
     failures += check(!ninfer::runtime::protection_has_live_donor(protection, borrower_only) &&
                           !ninfer::runtime::persistent_backfill_is_authorized(
                               protection, 12, borrower_only, revision(33)),
                       "backfill remained open after every frozen donor completed");
 
-    const std::array<ActiveAdmissionSnapshot, 1> unknown_active{
-        ActiveAdmissionSnapshot{.request_id = 99},
+    const std::array<CommittedAdmissionSnapshot, 1> unknown_active{
+        CommittedAdmissionSnapshot{.request_id = 99},
     };
     failures += check(throws_logic([&] {
                           ninfer::runtime::rebind_admission_protection(protection, unknown_active,
@@ -149,10 +149,10 @@ int main() {
     if (!first) { return 1; }
     scheduler.commit_admission(std::move(*first));
 
-    const std::array<ActiveAdmissionSnapshot, 3> active_after_first{
+    const std::array<CommittedAdmissionSnapshot, 3> active_after_first{
         incumbents[0],
         incumbents[1],
-        ActiveAdmissionSnapshot{
+        CommittedAdmissionSnapshot{
             .request_id     = 11,
             .backfill_epoch = epoch,
             .backfill_class = BackfillClass::Persistent,
@@ -172,17 +172,17 @@ int main() {
     scheduler.commit_admission(std::move(head_grant));
 
     using ExecutionAction = Scheduler::ExecutionAction;
-    failures += check(scheduler.should_attempt_admission(true, true, false, false, false) &&
-                          !scheduler.should_attempt_admission(false, true, true, true, false) &&
-                          !scheduler.should_attempt_admission(true, false, true, true, false) &&
-                          !scheduler.should_attempt_admission(true, true, true, false, false) &&
-                          scheduler.should_attempt_admission(true, true, true, true, false) &&
-                          !scheduler.should_attempt_admission(true, true, false, false, true) &&
+    failures += check(scheduler.should_attempt_admission(true, true, false, false, false, false) &&
+                          !scheduler.should_attempt_admission(false, true, true, true, false, false) &&
+                          !scheduler.should_attempt_admission(true, false, true, true, false, false) &&
+                          !scheduler.should_attempt_admission(true, true, true, false, false, false) &&
+                          scheduler.should_attempt_admission(true, true, true, true, false, false) &&
+                          !scheduler.should_attempt_admission(true, true, false, false, true, false) &&
                           scheduler.choose_execution(true, false, false) == ExecutionAction::Decode,
                       "admission and GPU-unit fairness gates changed");
     scheduler.set_prefill_lane(0);
     failures +=
-        check(!scheduler.should_attempt_admission(true, true, true, true, false) &&
+        check(!scheduler.should_attempt_admission(true, true, true, true, false, false) &&
                   scheduler.choose_execution(true, true, false) == ExecutionAction::Decode &&
                   scheduler.choose_execution(true, true, true) == ExecutionAction::Prefill,
               "prefill/decode alternation changed");
@@ -199,9 +199,52 @@ int main() {
                           model_membership.budgets[0].generated_tokens_remaining == 3,
                       "model-token licensing changed");
 
-    const auto active_set = scheduler.active_admission_set(slots, 1);
-    failures += check(active_set.size == 1 && active_set.requests[0].request_id == 21,
-                      "active logical admission snapshot lost request identity");
+    struct ReservedRequest {
+        std::shared_ptr<SchedulerRequest> request;
+        ninfer::runtime::LaneId destination;
+    };
+    std::array<std::optional<ReservedRequest>, 2> materializing;
+    const auto initial = scheduler.committed_admission_set(slots, materializing, 3);
+    scheduler.observe_fifo_head(30);
+    failures += check(scheduler.protect_blocked_head(30, initial.span(), revision(43)),
+                      "initial head did not protect its incumbent");
+    auto borrowed = scheduler.qualify_backfill(31, 1, initial.span(), revision(43));
+    if (!borrowed) { return 1; }
+    auto staged = std::make_shared<SchedulerRequest>();
+    staged->id = 31;
+    staged->backfill_epoch = borrowed->protection_epoch();
+    staged->backfill_class = borrowed->backfill_class();
+    materializing[0] = ReservedRequest{staged, {.value = 1}};
+    scheduler.commit_admission(std::move(*borrowed));
+    const auto with_staged = scheduler.committed_admission_set(slots, materializing, 3);
+    failures += check(scheduler.protect_blocked_head(30, with_staged.span(), revision(44)) &&
+                          with_staged.span().back().lane.value == 1 &&
+                          with_staged.span().back().backfill_class == BackfillClass::Persistent,
+                      "current-epoch reservation was lost before activation");
+
+    scheduler.on_waiting_removed(30);
+    scheduler.observe_fifo_head(32);
+    auto ordinary = std::make_shared<SchedulerRequest>();
+    ordinary->id = 32;
+    materializing[1] = ReservedRequest{ordinary, {.value = 2}};
+    scheduler.commit_admission(scheduler.grant_head(32, 1));
+    scheduler.observe_fifo_head(33);
+    const auto before_publish = scheduler.committed_admission_set(slots, materializing, 3);
+    failures += check(scheduler.protect_blocked_head(33, before_publish.span(), revision(45)),
+                      "new head did not recognize already-committed incumbents");
+
+    slots[2] = std::move(materializing[1]->request);
+    materializing[1].reset();
+    slots[1] = std::move(materializing[0]->request);
+    materializing[0].reset();
+    slots[0].reset();
+    const auto after_publish = scheduler.committed_admission_set(slots, materializing, 3);
+    failures += check(scheduler.protect_blocked_head(33, after_publish.span(), revision(46)),
+                      "out-of-order publication changed the new head's frozen donor set");
+
+    slots[0] = std::make_shared<SchedulerRequest>();
+    slots[0]->budget = SchedulerRequest::Budget{.tokens = 11};
+    slots[0]->sequence = 23;
 
     slots[0]->state          = SchedulerRequest::State::Control;
     slots[0]->output.control = {7, 8, 9};

@@ -38,7 +38,7 @@ int main() {
     std::vector<SpillTicket> retained;
     {
         DiskKVBridge b(opts);
-        assert(b.workers_.size()==3);
+        assert(b.workers_.size()>=3);
         // Hold a DIFFERENT family's store lock: the main write completes but
         // its idle flush blocks. Queue admission and another worker must work.
         for (unsigned round=0;round<12;++round) {

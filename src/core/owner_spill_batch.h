@@ -31,12 +31,12 @@ struct OwnerSpillBatch {
     template<class Bridge, class Prepare, class Ack>
     Result progress(Bridge& bridge, Prepare&& prepare, Ack&& ack) {
         if (failed) return Result::Failed;
-        if (!probe) {
-            probe = bridge.try_probe_batch(batch_ids, batch_kind);
-            if (!probe) return Result::Pending;
-        }
-        if (!DiskKVBridge::poll(probe)) return Result::Pending;
         if (!classified) {
+            if (!probe) {
+                probe = bridge.try_probe_batch(batch_ids, batch_kind);
+                if (!probe) return Result::Pending;
+            }
+            if (!DiskKVBridge::poll(probe)) return Result::Pending;
             if (probe->size != batch_ids.size()) { failed = true; return Result::Failed; }
             for (std::size_t i = 0; i < batch_ids.size(); ++i) {
                 const auto status = probe->results[i];

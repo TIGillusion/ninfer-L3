@@ -459,15 +459,6 @@ RequestBasePlan ProgramImplCore::plan_request(const PreparedPromptData& prompt,
 // Read-only admission preparation (see program.h): cache the L3 restore probe
 // on the base plan so a pending head does not re-run it behind the current
 // transaction. Pure function of the prompt digests and the disk index.
-void ProgramImplCore::prime_disk_probe(
-    detail::RequestBasePlanImpl<NINFER_QWEN36_VARIANT>& base) {
-    if (base.disk_probe_primed) { return; }
-    base.disk_probe_primed = true;
-    static const bool l3_trace = []{ const char* s = std::getenv("NINFER_L3_TRACE"); return s != nullptr && s[0] != ' '; }();
-    base.disk_probe_frontier =
-        l3_disk_restore_frontier(base.prefix_digests, base.summary.prompt_tokens, l3_trace);
-}
-
 std::optional<std::uint32_t> ProgramImplCore::l3_disk_restore_frontier(
     const qwen3_6::detail::PrefixShortlistDigests& digests, std::uint32_t prompt_tokens,
     bool trace) const {
@@ -505,7 +496,7 @@ std::optional<std::uint32_t> ProgramImplCore::l3_disk_restore_frontier(
                                       .hi      = digest[1],
                                       .tag     = tag,
                                       .frontier = E};
-            if (!disk_kv->contains(gate, DiskKVKind::StateImage)) {
+            if (!disk_kv->indexed(gate, DiskKVKind::StateImage)) {
                 if (trace) {
                     disk_kv_logf('D', "l3-probe",
                                  "skip | E=%u state=0 (gate) key=%016llx%016llx tag=%u", E,
@@ -565,25 +556,17 @@ std::optional<std::uint32_t> ProgramImplCore::l3_disk_restore_frontier(
                                      .tag      = tag,
                                      .frontier = (p + 1) *
                                                  static_cast<std::uint32_t>(kPagedKVPageSize)};
-        const bool main_ok = disk_kv->contains(main_id, DiskKVKind::MainKV);
-        bool backend_ok = false;
-        if (mtp) {
-            const DiskKVIdentity backend_id{.lo       = digest[0],
-                                            .hi       = digest[1],
-                                            .tag      = tag,
-                                            .frontier = (p + 1) *
-                                                        static_cast<std::uint32_t>(kPagedKVPageSize)};
-            backend_ok = disk_kv->contains(backend_id, DiskKVKind::BackendKV);
+        if (main_run == p && disk_kv->indexed(main_id, DiskKVKind::MainKV)) {
+            ++main_run;
         }
-        if (main_ok) { ++main_run; }
-        if (mtp && backend_ok) { ++backend_run; }
-        if (!main_ok && !mtp) {
-            // Prefix broken without an MTP dependency: every remaining
-            // candidate is deeper than the run - none can pass.
-            break;
+        if (mtp && p < max_bfull_pages && backend_run == p &&
+            disk_kv->indexed(main_id, DiskKVKind::BackendKV)) {
+            ++backend_run;
         }
+        if (main_run <= p) { break; }
         while (ci < gated.size() && gated[ci].full_pages == p + 1) {
             const auto& cand = gated[ci];
+            if (mtp && backend_run < cand.bfull_pages) { return best_E; }
             bool viable = main_run >= cand.full_pages &&
                           (!cand.main_tail_needed ||
                            [&] {
@@ -592,7 +575,7 @@ std::optional<std::uint32_t> ProgramImplCore::l3_disk_restore_frontier(
                                                        .hi       = digest[1],
                                                        .tag      = tag,
                                                        .frontier = cand.E};
-                               return disk_kv->contains(id, DiskKVKind::MainKV);
+                               return disk_kv->indexed(id, DiskKVKind::MainKV);
                            }());
             if (viable && mtp) {
                 viable = backend_run >= cand.bfull_pages &&
@@ -603,7 +586,7 @@ std::optional<std::uint32_t> ProgramImplCore::l3_disk_restore_frontier(
                                                       .hi       = digest[1],
                                                       .tag      = tag,
                                                       .frontier = cand.bF};
-                              return disk_kv->contains(id, DiskKVKind::BackendKV);
+                              return disk_kv->indexed(id, DiskKVKind::BackendKV);
                           }());
             }
             if (viable && (!best_E || cand.E > *best_E)) {
@@ -720,37 +703,6 @@ std::optional<AdmissionCandidate> ProgramImplCore::inspect_lane(
             }
             plan->reuse      = restore_path(source->rewrite_checkpoint.kind);
             plan->reuse_base = selected.frontier;
-        }
-    }
-
-    // A disk seam anchor deeper than the selected shared/rewrite restore beats it: the shallow
-    // candidate would restore at reuse_base and recompute [reuse_base, prompt) on the GPU —
-    // inside a tool loop that is the whole accumulated turn, every round — while the disk tier
-    // can seed the prefix to its own deeper frontier. Reject the shallow candidate so admission
-    // falls through to the Root path, whose L3 probe promotes reuse_base to the deepest
-    // matchable disk frontier. Guards mirror the Root probe block so a rejection only happens
-    // when that probe would actually run and restore.
-    if (plan->reuse != ReusePath::Root && disk_kv != nullptr && disk_kv_restore &&
-        (plan->reuse == ReusePath::SharedStablePrefix || is_rewrite_checkpoint_restore(plan->reuse)) &&
-        base.summary.publish_continuation && !prompt.has_media() &&
-        l3_state_scratch.has_value() && l3_kv_scratch.has_value() &&
-        (speculative_backend == SpeculativeBackend::None ||
-         speculative_backend == SpeculativeBackend::Mtp) &&
-        plan->summary.prompt_tokens != 0 &&
-        base.prefix_digests.size() >= plan->summary.prompt_tokens) {
-        static const bool l3_trace_shallow = []{ const char* s = std::getenv("NINFER_L3_TRACE"); return s != nullptr && s[0] != ' '; }();
-        const std::optional<std::uint32_t> disk_best =
-            base.disk_probe_primed
-                ? base.disk_probe_frontier
-                : l3_disk_restore_frontier(base.prefix_digests, plan->summary.prompt_tokens,
-                                           l3_trace_shallow);
-        if (disk_best && *disk_best > plan->reuse_base) {
-            if (l3_trace_shallow) {
-                disk_kv_logf('D', "l3-probe",
-                             "shallow rejected | path=%d base=%u disk=%u",
-                             static_cast<int>(plan->reuse), plan->reuse_base, *disk_best);
-            }
-            return std::nullopt;
         }
     }
 
@@ -953,7 +905,7 @@ std::optional<AdmissionCandidate> ProgramImplCore::inspect_lane(
     // Failure to seed later keeps the accounting (the prefill then recomputes the
     // [0,E) segment as an unreported replay; the engine-visible contract holds).
     if (plan->reuse == ReusePath::Root && disk_kv != nullptr && disk_kv_restore) {
-        static const bool l3_trace_enter = []{ const char* s = std::getenv("NINFER_L3_TRACE"); return s != nullptr && s[0] != ' '; }();
+        static const bool l3_trace_enter = []{ const char* s = std::getenv("NINFER_L3_TRACE"); return s != nullptr && s[0] != '\0'; }();
         if (l3_trace_enter) {
             disk_kv_logf('D', "l3-probe", "enter | src=%d/%d spec=%d pub=%d slots=%u dig=%zu/%u",
                     static_cast<int>(source != nullptr), static_cast<int>(shared_source != nullptr),
@@ -983,17 +935,29 @@ std::optional<AdmissionCandidate> ProgramImplCore::inspect_lane(
         } else {
         // Candidate-level detail is debug-only (NINFER_L3_TRACE=1): the
         // per-candidate lines flood the log at one entry per frontier.
-        static const bool l3_trace = []{ const char* s = std::getenv("NINFER_L3_TRACE"); return s != nullptr && s[0] != ' '; }();
+        static const bool l3_trace = []{ const char* s = std::getenv("NINFER_L3_TRACE"); return s != nullptr && s[0] != '\0'; }();
         const std::optional<std::uint32_t> best_E =
-            base.disk_probe_primed
-                ? base.disk_probe_frontier
-                : l3_disk_restore_frontier(base.prefix_digests, plan->summary.prompt_tokens,
-                                           l3_trace);
+            l3_disk_restore_frontier(base.prefix_digests, plan->summary.prompt_tokens, l3_trace);
         if (best_E) {
             disk_kv_logf('I', "l3-probe", "best_E=%u", *best_E);
             const std::uint32_t E = *best_E;
             plan->reuse_base                     = E;
             plan->summary.reusable_prompt_tokens = E;
+            {
+                const std::uint64_t main_bytes =
+                    static_cast<std::uint64_t>(pages_for_tokens(E)) * text_host_kv_page_stride;
+                const std::uint64_t backend_bytes =
+                    (speculative_backend == SpeculativeBackend::Mtp &&
+                     backend_host_kv_page_stride != 0)
+                        ? static_cast<std::uint64_t>(
+                              pages_for_tokens(backend_frontier_at(speculative_backend, E))) *
+                              backend_host_kv_page_stride
+                        : 0ULL;
+                const std::uint64_t state_bytes =
+                    state_images ? static_cast<std::uint64_t>(state_images->host_layout().image_bytes)
+                                 : 0ULL;
+                plan->disk_restore_bytes = main_bytes + backend_bytes + state_bytes;
+            }
             // A failed disk seed degrades to an honest full recompute, and that recompute
             // re-splits at every capture/rewrite boundary — MORE prefill steps than the
             // plain full-prompt chunk count the kept booking projected (observed:
@@ -1042,6 +1006,23 @@ std::optional<AdmissionCandidate> ProgramImplCore::inspect_lane(
             if (l3_trace) { disk_kv_logf('D', "l3-probe", "no candidate passed"); }
         }
         }  // closes the host-state-slot availability else
+    } else if (plan->reuse == ReusePath::Root) {
+        // ROT-FORENSICS: a Root admission that skipped the disk-seed block.
+        // Hours-long all-miss windows degrade every admission through here
+        // (2026-11-16/17: reserve reuse=0 base=0 while disk chains stayed 99%
+        // restorable) - this line names which gate blocked the seed.
+        disk_kv_logf('I', "l3-admit",
+                     "root-noseed | src=%d/%d pub=%d slots=%u dig_ge=%d "
+                     "media=%d scratch=%d/%d tok=%u",
+                     static_cast<int>(source != nullptr),
+                     static_cast<int>(shared_source != nullptr),
+                     static_cast<int>(base.summary.publish_continuation),
+                     disk_kv ? disk_kv->slot_count(DiskKVKind::StateImage) : 0U,
+                     static_cast<int>(base.prefix_digests.size() >= plan->summary.prompt_tokens),
+                     static_cast<int>(prompt.has_media()),
+                     static_cast<int>(l3_state_scratch.has_value()),
+                     static_cast<int>(l3_kv_scratch.has_value()),
+                     plan->summary.prompt_tokens);
     }
     // L3 (disk) restore: the plan KEEPS the base plan's service-work booking,
     // which was projected over the FULL prompt with ALL capture/rewrite

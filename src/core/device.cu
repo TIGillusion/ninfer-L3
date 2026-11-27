@@ -7,9 +7,13 @@
 #include <string>
 #include <utility>
 
+#ifdef _WIN32
+#include "core/posix_shim.h"
+#else
 #include <fcntl.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 namespace ninfer {
 namespace {
@@ -87,8 +91,10 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
         ::close(log_fd);
     }
     // Best-effort stderr, non-blocking so a dead stdout pipe cannot stall the exit.
+#ifndef _WIN32
     const int stderr_flags = ::fcntl(STDERR_FILENO, F_GETFL, 0);
     if (stderr_flags >= 0) { ::fcntl(STDERR_FILENO, F_SETFL, stderr_flags | O_NONBLOCK); }
+#endif
     if (n > 0) { (void)::write(STDERR_FILENO, message, static_cast<std::size_t>(n)); }
     std::_Exit(70);  // restart required: device state can no longer be trusted
 }

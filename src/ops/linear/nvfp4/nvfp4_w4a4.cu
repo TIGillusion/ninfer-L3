@@ -11,7 +11,7 @@
 #include <type_traits>
 
 namespace ninfer::ops::detail {
-namespace {
+namespace ninfer_anon_nvfp4_w4a4 {
 
 using M32N64                      = Nvfp4W4a4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
 using M32N128                     = Nvfp4W4a4MmaSchedule<32, 128, 256, 2, 4, 2, 1>;

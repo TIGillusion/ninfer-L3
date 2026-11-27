@@ -15,10 +15,30 @@
 #include <unordered_map>
 #include <utility>
 
+#ifdef _WIN32
+#include "core/posix_shim.h"
+#else
 #include <fcntl.h>
+#endif
+#ifdef _WIN32
+#include "core/posix_shim.h"
+#else
+#ifdef _WIN32
+#include "core/posix_shim.h"
+#else
 #include <sys/mman.h>
+#endif
+#endif
+#ifdef _WIN32
+#include "core/posix_shim.h"
+#else
 #include <sys/stat.h>
+#endif
+#ifdef _WIN32
+#include "core/posix_shim.h"
+#else
 #include <unistd.h>
+#endif
 
 namespace ninfer::artifact {
 namespace {
@@ -177,12 +197,20 @@ struct TransparentStringHash {
 class MappedFile {
 public:
     explicit MappedFile(const std::filesystem::path& path) {
+        #ifdef _WIN32
+        // std::filesystem::path::value_type is wchar_t on Windows.
+        const int fd = ::open(path.string().c_str(), O_RDONLY | O_CLOEXEC);
+#else
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+#endif
         if (fd < 0) {
             throw std::system_error(errno, std::generic_category(), "open " + path.string());
         }
 
-        struct stat status {};
+        // _stat64, not the SDK's 32-bit `struct stat` (4-byte st_size): the
+        // SDK's plain fstat returns EOVERFLOW for files over 2 GiB, which the
+        // shim's _stat64-based fstat overload avoids (probe-proven).
+        struct _stat64 status {};
 
         if (::fstat(fd, &status) != 0) {
             const int error = errno;
@@ -228,15 +256,15 @@ public:
             reinterpret_cast<std::uintptr_t>(destination.data()) % alignment != 0) {
             throw ArtifactError("direct artifact read is not 4096-byte aligned");
         }
-        if (absolute_offset > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) ||
-            destination.size() > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
+        if (absolute_offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            destination.size() > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
             throw ArtifactError("direct artifact read exceeds platform I/O limits");
         }
 
         ssize_t bytes = -1;
         do {
             bytes = ::pread(fd_, destination.data(), destination.size(),
-                            static_cast<off_t>(absolute_offset));
+                            static_cast<std::int64_t>(absolute_offset));
         } while (bytes < 0 && errno == EINTR);
         if (bytes < 0) {
             throw std::system_error(errno, std::generic_category(), "direct artifact read");
@@ -245,7 +273,9 @@ public:
     }
 
     void drop_cache() const noexcept {
+#ifndef _WIN32
         if (fd_ >= 0) { (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED); }
+#endif
     }
 
 private:

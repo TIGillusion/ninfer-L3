@@ -200,6 +200,10 @@ public:
         PublishedActivation(const PublishedActivation&)            = delete;
         PublishedActivation& operator=(const PublishedActivation&) = delete;
 
+        [[nodiscard]] BeginSummary begin() const {
+            if (!result_) { throw std::logic_error("published activation is empty"); }
+            return result_->begin;
+        }
         [[nodiscard]] const SequenceHandle& sequence() const {
             if (!result_) { throw std::logic_error("published activation is empty"); }
             return result_->sequence;
@@ -476,7 +480,17 @@ public:
     [[nodiscard]] Inspection inspect(Program& program, const PreparedPrompt& prompt,
                                      const RequestBasePlan& base, std::uint64_t publication_order) {
         if (!std::holds_alternative<std::monostate>(transaction_) ||
-            !program.materialization_slot_free()) {
+            !program.materialization_reservable()) {
+            return {.readiness = Readiness::TemporarilyBlocked};
+        }
+        // Pressure planning single-flight pre-check: plan_materialization's
+        // session constructor refuses the same conditions, but by then the
+        // whole per-candidate inspect_admission build has already been paid —
+        // pure waste per doomed admission (194 doomed attempts in the
+        // 2026-11-22 23:3x burst window alone; chronic since 11-15, 3102 on
+        // 11-17). Same TemporarilyBlocked outcome the throw would produce,
+        // minus the wasted candidate inspection.
+        if (!program.pressure_planning_startable()) {
             return {.readiness = Readiness::TemporarilyBlocked};
         }
         if (publication_order == 0) {
@@ -526,22 +540,70 @@ public:
                 if (!valid_prefix_index_entry(index)) { continue; }
                 const std::optional<PrefixShortlistKey> incoming =
                     base.prefix_shortlist_key(index.key.frontier);
-                if (!incoming || *incoming != index.key) { continue; }
+                if (!incoming || *incoming != index.key) {
+                    // Adoption forensics: name every near-match refusal for
+                    // frontiers the incoming prompt actually covers (2026-11-23:
+                    // growing conversations missed every round while identical
+                    // repeats hit — the refusal reason was invisible).
+                    if (index.key.frontier != 0 &&
+                        index.key.frontier <= base.summary().prompt_tokens) {
+                        static std::atomic<std::uint64_t> cand_log{0};
+                        if (cand_log.fetch_add(1, std::memory_order_relaxed) % 32U == 0) {
+                            std::fprintf(stderr,
+                                         "[admit-cand] key-miss frontier=%u in_chain=%d shared=%d\n",
+                                         index.key.frontier, incoming ? 1 : 0,
+                                         index.shared ? 1 : 0);
+                        }
+                    }
+                    continue;
+                }
 
                 if (!index.shared) {
                     const CatalogEntry& entry = catalog_[index.slot];
                     if (entry.state != CatalogState::Catalogued || !entry.handle ||
                         private_has_active_edge(index.slot)) {
+                        std::fprintf(stderr,
+                                     "[admit-cand] entry-unusable frontier=%u state=%d handle=%d edge=%d\n",
+                                     index.key.frontier,
+                                     static_cast<int>(entry.state),
+                                     entry.handle ? 1 : 0,
+                                     private_has_active_edge(index.slot) ? 1 : 0);
                         continue;
                     }
                     const bool retain =
                         entry.session && (!base.context_cache().session_key ||
                                           *entry.session != *base.context_cache().session_key ||
                                           !base.context_cache().update_session_index);
-                    std::optional<AdmissionCandidate> plan =
-                        program.inspect_admission(prompt, base, *destination, &*entry.handle,
-                                                  nullptr, index.checkpoint, retain);
-                    if (!plan) { continue; }
+                    std::optional<AdmissionCandidate> plan;
+                    try {
+                        plan = program.inspect_admission(prompt, base, *destination,
+                                                         &*entry.handle, nullptr,
+                                                         index.checkpoint, retain);
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr,
+                                     "[admit-cand] inspect-throw frontier=%u: %s\n",
+                                     index.key.frontier, e.what());
+                        // The candidate raced the catalog (stale checkpoint
+                        // owner / mid-inspect eviction): it is unusable NOW —
+                        // skip it exactly like a null plan. Letting it escape
+                        // maps to complete_error → HTTP 500 for the whole
+                        // request, while the identical race caught inside
+                        // plan_materialization degrades to a retryable 503
+                        // (observed 2026-11-12 17:04: five 500s from
+                        // "checkpoint recovery owner is stale" under churn).
+                        continue;
+                    } catch (...) {
+                        std::fprintf(stderr,
+                                     "[admit-cand] inspect-throw frontier=%u: unknown\n",
+                                     index.key.frontier);
+                        continue;
+                    }
+                    if (!plan) {
+                        std::fprintf(stderr,
+                                     "[admit-cand] inspect-null frontier=%u reusable=0\n",
+                                     index.key.frontier);
+                        continue;
+                    }
                     if (plan->summary().reusable_prompt_tokens == 0 ||
                         (retain &&
                          plan->identity_assessment().source_mode != PrivateSourceMode::Retain)) {
@@ -572,8 +634,13 @@ public:
 
                 const SharedCatalogEntry& entry = shared_catalog_[index.slot];
                 if (entry.state != SharedCatalogState::Catalogued || !entry.handle) { continue; }
-                std::optional<AdmissionCandidate> plan = program.inspect_admission(
-                    prompt, base, *destination, nullptr, &*entry.handle, index.checkpoint, false);
+                std::optional<AdmissionCandidate> plan;
+                try {
+                    plan = program.inspect_admission(prompt, base, *destination, nullptr,
+                                                     &*entry.handle, index.checkpoint, false);
+                } catch (...) {
+                    continue;   // same candidate race as the private path above
+                }
                 if (!plan) { continue; }
                 if (plan->summary().reusable_prompt_tokens == 0 ||
                     plan->identity_assessment().source_mode != PrivateSourceMode::Retain) {
@@ -623,9 +690,14 @@ public:
     [[nodiscard]] std::optional<PersistentBackfillProof>
     prove_persistent_backfill(Program& program, const RequestBasePlan& blocked_head,
                               const Choice& candidate,
-                              std::span<const SequenceHandle> persistent_borrowers) const {
+                              std::span<const LaneId> persistent_borrowers) const {
         if (!candidate.plan_ || candidate.resource_revision() != program.resource_revision()) {
             return std::nullopt;
+        }
+        for (const LaneId lane : persistent_borrowers) {
+            if (lane.value >= lane_count_ || lanes_[lane.value] == LogicalLaneState::Free) {
+                throw std::logic_error("backfill borrower has no committed admission");
+            }
         }
         return program.prove_persistent_backfill(blocked_head, *candidate.plan_,
                                                  persistent_borrowers);
@@ -635,7 +707,7 @@ public:
     reserve_materialization(Program& program, Choice&& choice, PreparedPrompt&& prompt,
                             CancellationFlagView cancellation) {
         if (!std::holds_alternative<std::monostate>(transaction_) ||
-            !program.materialization_slot_free()) {
+            !program.materialization_reservable()) {
             throw std::logic_error("ResourceManager already owns a resource transaction");
         }
         const std::uint32_t mat_slot = program.free_materialization_slot();
@@ -676,8 +748,7 @@ public:
     }
 
     [[nodiscard]] ContextTransactionOutcome
-    progress_context_transaction(Program& program, CancellationFlagView cancellation,
-                                 std::uint32_t decode_ready) {
+    progress_context_transaction(Program& program, CancellationFlagView cancellation) {
         const bool manager_progressable = !std::holds_alternative<std::monostate>(transaction_) ||
                                           mat_records_[0].has_value() ||
                                           mat_records_[1].has_value();
@@ -685,7 +756,7 @@ public:
             throw std::logic_error("ResourceManager has no progressable resource transaction");
         }
         ProgramContextTransactionProgress progress =
-            program.progress_context_transaction(cancellation, decode_ready);
+            program.progress_context_transaction(cancellation);
         return std::visit(
             [&](auto&& result) -> ContextTransactionOutcome {
                 using Result = std::decay_t<decltype(result)>;
@@ -864,14 +935,30 @@ public:
             const auto append_private_checkpoint = [&](PlanningOwnerId owner, std::uint32_t slot,
                                                        const auto& checkpoint) {
                 const CatalogEntry& entry = catalog_[slot];
+                std::uint64_t baseline_recovery_ns = 0;
+                try {
+                    baseline_recovery_ns = price_checkpoint_recovery_work(
+                        cost_model_,
+                        program.checkpoint_recovery_work(*entry.handle, checkpoint.ref));
+                } catch (...) {
+                    // Stale catalogued owner (its continuation was recycled
+                    // elsewhere while this entry stayed catalogued): pricing
+                    // this checkpoint throws, and ONE escape here poisoned
+                    // EVERY subsequent admission — plan_materialization's
+                    // top-level catch returned TemporarilyBlocked for the
+                    // whole planning, the entry was never cleaned, and the
+                    // engine sat at running=0 503-ing everything (observed
+                    // 2026-11-12 23:02, ~60 consecutive admission failures on
+                    // an idle engine). Skip the checkpoint; the owner record
+                    // stays with no checkpoint policies (harmless).
+                    return;
+                }
                 checkpoint_policies.push_back(typename CapturePlanner::CheckpointPolicy{
                     .owner                = owner,
                     .checkpoint           = checkpoint.ref,
                     .demand_mask          = committed_demand_mask_for(checkpoint.shortlist_key),
                     .rebuild_ns           = cost_model_.prefill_ns(checkpoint.rebuild_work),
-                    .baseline_recovery_ns = price_checkpoint_recovery_work(
-                        cost_model_,
-                        program.checkpoint_recovery_work(*entry.handle, checkpoint.ref)),
+                    .baseline_recovery_ns = baseline_recovery_ns,
                 });
             };
             for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
@@ -932,15 +1019,21 @@ public:
                     .private_retention_weight = 0,
                     .explicit_shared_credit   = entry.explicit_credit,
                 });
+                std::uint64_t baseline_recovery_ns = 0;
+                try {
+                    baseline_recovery_ns = price_checkpoint_recovery_work(
+                        cost_model_, program.checkpoint_recovery_work(
+                                         *entry.handle, entry.summary.checkpoint.ref));
+                } catch (...) {
+                    continue;   // stale shared owner: skip this checkpoint (see above)
+                }
                 checkpoint_policies.push_back(typename CapturePlanner::CheckpointPolicy{
                     .owner      = owner,
                     .checkpoint = entry.summary.checkpoint.ref,
                     .demand_mask =
                         committed_demand_mask_for(entry.summary.checkpoint.shortlist_key),
                     .rebuild_ns = cost_model_.prefill_ns(entry.summary.checkpoint.rebuild_work),
-                    .baseline_recovery_ns = price_checkpoint_recovery_work(
-                        cost_model_, program.checkpoint_recovery_work(
-                                         *entry.handle, entry.summary.checkpoint.ref)),
+                    .baseline_recovery_ns = baseline_recovery_ns,
                 });
             }
 
@@ -1855,6 +1948,17 @@ private:
             if (cursor >= prefix_index_.size()) {
                 throw std::logic_error("prefix index exceeded fixed capacity");
             }
+            // Adoption forensics: registration of sub-floor checkpoints (2026-11-23:
+            // identical sub-floor repeats never adopted — name what the index
+            // actually holds for small chains).
+            if (checkpoint.ref.frontier != 0 && checkpoint.ref.frontier <= 8192U) {
+                static std::atomic<std::uint64_t> idx_log{0};
+                if (idx_log.fetch_add(1, std::memory_order_relaxed) % 64U == 0) {
+                    std::fprintf(stderr,
+                                 "[admit-cand] idx-reg frontier=%u shared=%d\n",
+                                 checkpoint.ref.frontier, shared ? 1 : 0);
+                }
+            }
             prefix_index_[cursor++] = PrefixIndexEntry{
                  .occupied   = true,
                  .shared     = shared,
@@ -1985,8 +2089,17 @@ private:
         const auto append_existing = [&](PlanningOwnerId owner, const auto& handle,
                                          const auto& checkpoint) {
             const std::uint64_t rebuild  = cost_model_.prefill_ns(checkpoint.rebuild_work);
-            const std::uint64_t recovery = price_checkpoint_recovery_work(
-                cost_model_, program.checkpoint_recovery_work(handle, checkpoint.ref));
+            std::uint64_t recovery = 0;
+            try {
+                recovery = price_checkpoint_recovery_work(
+                    cost_model_, program.checkpoint_recovery_work(handle, checkpoint.ref));
+            } catch (...) {
+                // Stale catalogued owner racing the catalog: skip this entry
+                // instead of poisoning the whole planning attempt (2026-11-12
+                // admission outage: one stale entry 503'd every request for
+                // minutes on an idle engine).
+                return;
+            }
             projected_checkpoints.push_back(ContextPortfolioCheckpointValue{
                 .owner       = owner,
                 .demand_mask = demand_mask_for(checkpoint.shortlist_key, provisional_demand),
@@ -2170,6 +2283,16 @@ private:
                     if (observation == nullptr) {
                         throw std::logic_error("catalogued checkpoint has no policy observation");
                     }
+                    std::uint64_t baseline_recovery_ns = 0;
+                    try {
+                        baseline_recovery_ns = price_checkpoint_recovery_work(
+                            cost_model_,
+                            program.checkpoint_recovery_work(*entry.handle, checkpoint.ref));
+                    } catch (...) {
+                        // Stale catalogued owner (see above): skip this
+                        // checkpoint, keep planning alive.
+                        return;
+                    }
                     selected_hits = std::max(selected_hits, observation->selected_hit_count);
                     checkpoint_policies.push_back(MaterializationCheckpointPolicy{
                         .owner              = owner,
@@ -2180,9 +2303,7 @@ private:
                         .demand_mask =
                             demand_mask_for(checkpoint.shortlist_key, provisional_demand),
                         .rebuild_ns           = cost_model_.prefill_ns(checkpoint.rebuild_work),
-                        .baseline_recovery_ns = price_checkpoint_recovery_work(
-                            cost_model_,
-                            program.checkpoint_recovery_work(*entry.handle, checkpoint.ref)),
+                        .baseline_recovery_ns = baseline_recovery_ns,
                     });
                 };
                 if (entry.summary.endpoint) { append_checkpoint(*entry.summary.endpoint); }
@@ -2912,32 +3033,6 @@ private:
         entry.state = SharedCatalogState::Catalogued;
     }
 
-    void restore_unreported_materialization(const MaterializationRecord& record) noexcept {
-        if (record.private_source &&
-            catalog_[record.private_source->slot].state == CatalogState::Claimed) {
-            catalog_[record.private_source->slot].state = CatalogState::Catalogued;
-        }
-        if (record.shared_source) {
-            SharedCatalogEntry& source = shared_catalog_[record.shared_source->slot];
-            if (source.transaction_pins != 0) { --source.transaction_pins; }
-        }
-        for (const OwnerClaim& claim : record.private_claims) {
-            CatalogEntry& entry = catalog_[claim.capability.slot];
-            if (entry.state == CatalogState::Claimed) { entry.state = CatalogState::Catalogued; }
-        }
-        for (const OwnerClaim& claim : record.shared_claims) {
-            SharedCatalogEntry& entry = shared_catalog_[claim.capability.slot];
-            if (entry.state == SharedCatalogState::Claimed) {
-                entry.state = SharedCatalogState::Catalogued;
-            }
-        }
-        CatalogEntry& publication = catalog_[record.publication_slot];
-        if (publication.state == CatalogState::Claimed && publication.id == 0 &&
-            !publication.handle) {
-            publication.state = CatalogState::Vacant;
-        }
-    }
-
     [[nodiscard]] MaterializationOutcome
     adopt_materialization_progress(Program& program, ProgramMaterializationResult&& result) {
         // Route by the slot the program stamped on the result; two material-
@@ -2951,19 +3046,11 @@ private:
         if (result.status == ContextTransactionStatus::InProgress) {
             throw std::logic_error("terminal materialization result is marked in progress");
         }
-        // Layer 2 of the 500-race fix (degradation): a RetryableFailure result is
-        // a legitimate terminal outcome. The program-side early return (deferred
-        // destructive source truncation) emits it with NO acknowledgements at
-        // all: no source row, no victim rows. Roll the record back cleanly and
-        // surface 503 instead of throwing logic_error (HTTP 500) here.
-        const bool retryable_failure =
-            result.status == ContextTransactionStatus::RetryableFailure;
-        const bool acknowledged =
-            result.victims.size() == record->private_claims.size() &&
-            result.shared_victims.size() == record->shared_claims.size();
-        if (!retryable_failure && !acknowledged) {
+        if (result.victims.size() != record->private_claims.size() ||
+            result.shared_victims.size() != record->shared_claims.size()) {
             throw std::logic_error("materialization result is not action aligned");
         }
+        using Disposition = MaterializationSourceDisposition;
         const auto private_result_for = [&](const OwnerClaim& claim) -> const auto& {
             const auto found =
                 std::find_if(result.victims.begin(), result.victims.end(),
@@ -3037,13 +3124,11 @@ private:
                 throw std::logic_error("materialization shared claim manifest is not unique");
             }
         }
-        if (acknowledged) {
-            for (const OwnerClaim& claim : record->private_claims) {
-                validate_private_action(claim, published, private_result_for(claim));
-            }
-            for (const OwnerClaim& claim : record->shared_claims) {
-                validate_shared_action(claim, published, shared_result_for(claim));
-            }
+        for (const OwnerClaim& claim : record->private_claims) {
+            validate_private_action(claim, published, private_result_for(claim));
+        }
+        for (const OwnerClaim& claim : record->shared_claims) {
+            validate_shared_action(claim, published, shared_result_for(claim));
         }
 
         if (record->private_source) {
@@ -3053,21 +3138,22 @@ private:
                 throw std::logic_error("materialization private source capability is malformed");
             }
             const CatalogEntry& source = catalog_[capability.slot];
-            // A retryable failure may legitimately carry no source acknowledgement
-            // (the truncation was deferred before complete_source_acknowledgement).
-            // Skip the strict structure check; the !published rollback below
-            // restores the claimed entry.
-            if ((!retryable_failure || result.source) &&
-                (!result.source || source.state != CatalogState::Claimed ||
-                source.id != capability.owner.id || source.revision != capability.generation ||
-                (!published && result.source->mode != PrivateSourceMode::Retain) ||
-                (published && result.source->mode != record->source_mode) ||
+            if (!result.source || source.state != CatalogState::Claimed ||
+                source.id != capability.owner.id || source.revision != capability.generation) {
+                throw std::logic_error("materialization private source capability changed");
+            }
+            const Disposition disposition = result.source->disposition;
+            const bool consume = record->source_mode == PrivateSourceMode::ConsumeToActive;
+            const bool valid_disposition =
+                published ? disposition == (consume ? Disposition::Consumed : Disposition::Retained)
+                          : disposition == Disposition::Retained ||
+                                (consume && disposition == Disposition::Released);
+            if (!valid_disposition ||
                 (result.source->final_summary &&
-                 !valid_continuation_summary(*result.source->final_summary)) ||
-                (result.source->mode == PrivateSourceMode::ConsumeToActive &&
-                 result.source->final_summary) ||
-                (published && result.source->mode == PrivateSourceMode::Retain &&
-                 private_has_active_edge(capability.slot)))) {
+                 (disposition != Disposition::Retained ||
+                  !valid_continuation_summary(*result.source->final_summary))) ||
+                (published && disposition == Disposition::Retained &&
+                 private_has_active_edge(capability.slot))) {
                 throw std::logic_error("materialization private source result is invalid");
             }
         } else if (result.source) {
@@ -3080,9 +3166,6 @@ private:
                 capability.slot >= shared_catalog_count_) {
                 throw std::logic_error("materialization shared source capability is malformed");
             }
-            // Same retryable-failure relaxation as the private source above: no
-            // shared acknowledgement is a legal shape for a deferred truncation.
-            if (!retryable_failure || result.shared_source) {
             const SharedCatalogEntry& source       = shared_catalog_[capability.slot];
             const std::uint32_t current_references = shared_active_edge_count(capability.slot);
             if (!result.shared_source || source.transaction_pins == 0 ||
@@ -3103,7 +3186,6 @@ private:
                     throw std::logic_error("materialization shared source summary is invalid");
                 }
             }
-            }
         } else if (result.shared_source) {
             throw std::logic_error("materialization returned an unexpected shared source result");
         }
@@ -3115,7 +3197,7 @@ private:
                 publication_released ||
                 (record->private_source &&
                  record->publication_slot == record->private_source->slot && result.source &&
-                 result.source->mode == PrivateSourceMode::ConsumeToActive);
+                 result.source->disposition == Disposition::Consumed);
             for (const OwnerClaim& claim : record->private_claims) {
                 if (publication_released || claim.capability.slot != record->publication_slot) {
                     continue;
@@ -3131,20 +3213,18 @@ private:
         }
 
         if (published) { observe_selected_hit(*record); }
-        if (acknowledged) {
-            for (const OwnerClaim& claim : record->private_claims) {
-                apply_private_action(claim, published, private_result_for(claim));
-            }
-            for (const OwnerClaim& claim : record->shared_claims) {
-                apply_shared_action(claim, published, shared_result_for(claim));
-            }
+        for (const OwnerClaim& claim : record->private_claims) {
+            apply_private_action(claim, published, private_result_for(claim));
+        }
+        for (const OwnerClaim& claim : record->shared_claims) {
+            apply_shared_action(claim, published, shared_result_for(claim));
         }
 
         bool retained_private_source = false;
         if (record->private_source && result.source) {
             const CatalogCapability capability = *record->private_source;
             CatalogEntry& source               = catalog_[capability.slot];
-            if (result.source->mode == PrivateSourceMode::Retain) {
+            if (result.source->disposition == Disposition::Retained) {
                 if (result.source->final_summary) {
                     assign_continuation_summary(source.summary, *result.source->final_summary);
                     migrate_observations(source, *result.source->final_summary, source.retention);
@@ -3154,7 +3234,10 @@ private:
                 }
                 source.state            = CatalogState::Catalogued;
                 retained_private_source = result.status == ContextTransactionStatus::Published;
-            } else if (result.source->mode == PrivateSourceMode::ConsumeToActive) {
+            } else if (result.source->disposition == Disposition::Released) {
+                erase_session_if_owner(source.id);
+                clear_catalog_entry(source);
+            } else if (result.source->disposition == Disposition::Consumed) {
                 erase_session_if_owner(source.id);
                 source.handle.reset();
                 source.summary.endpoint.reset();
@@ -3182,7 +3265,11 @@ private:
         observe_operations(result);
 
         if (!published) {
-            restore_unreported_materialization(*record);
+            CatalogEntry& publication = catalog_[record->publication_slot];
+            if (publication.state == CatalogState::Claimed && publication.id == 0 &&
+                !publication.handle) {
+                publication.state = CatalogState::Vacant;
+            }
             lanes_[record->destination.value] = LogicalLaneState::Free;
             const LaneId failed_destination = record->destination;
             slot_record.reset();

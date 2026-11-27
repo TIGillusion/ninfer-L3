@@ -55,37 +55,8 @@ constexpr std::uint32_t kL3ScratchPages = 128;
 // probe batch at a time, so its dedicated staging scratch never needs more.
 constexpr std::uint32_t kSpillBatchMax = static_cast<std::uint32_t>(kDiskKVProbeBatchMax);
 
-// Bounded in-visit wait for the disk seed, in milliseconds; 0 (the default) means no
-// wait at all. Read once, so a sweep is a container restart and cannot drift mid-run.
-// Rationale: a restore advances one batch per scheduling step, but a batch only needs
-// ~66ms of reads plus ~21ms of H2D while a step under load is ~170ms, so most of each
-// step is spent waiting for the next one. Waiting inside the visit trades engine-thread
-// time (which would otherwise decode) for a shorter restore window.
-std::uint32_t l3_seed_spin_ms() {
-    static const std::uint32_t value = []() -> std::uint32_t {
-        if (const char* s = std::getenv("NINFER_SEED_SPIN_MS")) {
-            const auto v = std::strtoul(s, nullptr, 10);
-            if (v <= 2000U) { return static_cast<std::uint32_t>(v); }
-        }
-        return 0U;
-    }();
-    return value;
-}
-
-// Queue-side deadline for seed read tickets. A ticket still Pending this long after
-// submission was never dequeued: every bridge worker is wedged in deadline-less store IO
-// on a hung volume, so the dequeued-side deadline (bounded_large_read, 60s) never starts.
-// Expiry is treated as IOFailure and the seed degrades to an honest full recompute —
-// bounded, instead of the sentinel exiting the process at 300s.
-// (observed: phase-0 seed read Pending 300s, l3-stall exit, 77s restart.)
-// Queue-side deadline for seed read tickets. A ticket still Pending this long after
-// submission was never dequeued: every bridge worker is wedged in deadline-less store IO
-// on a hung volume, so the dequeued-side deadline (bounded_large_read) never starts.
-// Expiry is treated as IOFailure and the seed degrades to an honest full recompute —
-// bounded, instead of the sentinel exiting the process at 300s.
-// (observed: phase-0 seed read Pending 300s, l3-stall exit, 77s restart.)
-// 30s default: a healthy seed completes in well under 3s (2.5GB/s measured), so 30s is
-// 10x headroom — production policy is fail-fast-to-recompute, not wait-it-out.
+// Restore workers use the bridge deadline to detect stopped I/O. A timeout
+// never acknowledges a worker's outstanding borrow of pinned host memory.
 std::chrono::milliseconds l3_queue_deadline() {
     static const std::chrono::milliseconds value = []() -> std::chrono::milliseconds {
         if (const char* s = std::getenv("NINFER_L3_QUEUE_TIMEOUT_MS")) {
@@ -95,6 +66,24 @@ std::chrono::milliseconds l3_queue_deadline() {
         return std::chrono::milliseconds(30000);
     }();
     return value;
+}
+
+// Name a terminal read result for the seed forensics. "kv-read-queue-deadline"
+// keeps its historical string for the genuine v2 deadline expiry; every
+// worker-side failure names its own mode so a corrupt page can never again
+// masquerade as a wedged queue in the logs.
+const char* read_result_reason(DiskReadResult r) noexcept {
+    switch (r) {
+        case DiskReadResult::QueueDeadline: return "kv-read-queue-deadline";
+        case DiskReadResult::Missing:       return "kv-read-missing";
+        case DiskReadResult::BadHeader:     return "kv-read-badheader";
+        case DiskReadResult::BadIdentity:   return "kv-read-badidentity";
+        case DiskReadResult::BadCRC:        return "kv-read-badcrc";
+        case DiskReadResult::BadSize:       return "kv-read-badsize";
+        case DiskReadResult::IOFailure:     return "kv-read-iofailure";
+        case DiskReadResult::Disabled:      return "kv-read-disabled";
+        default:                            return "kv-read-failed";
+    }
 }
 
 std::uint32_t normalized_private_capacity(const ContextCacheOptions& options) {
@@ -322,6 +311,11 @@ detail::PhysicalResources checked_resource_sum(detail::PhysicalResources left,
                                                detail::PhysicalResources right);
 detail::PhysicalResources checked_resource_difference(detail::PhysicalResources value,
                                                       detail::PhysicalResources removed);
+// Tolerant (clamping) variant used where an over-large removal is a plan
+// detail rather than corruption (pressure checkpoint-drop effects): a
+// saturated store must degrade the plan, never fail the engine.
+detail::PhysicalResources positive_resource_difference(detail::PhysicalResources value,
+                                                       detail::PhysicalResources removed) noexcept;
 
 qwen3_6::detail::PressureDecision
 combine_checkpoint_and_replica_target(qwen3_6::detail::PressureDecision checkpoint,
@@ -377,10 +371,16 @@ explicit_pressure_target(const qwen3_6::detail::PressureDecision& complete) {
     explicit_target.state_changes      = complete.state_changes;
     explicit_target.main_kv_changes    = complete.main_kv_changes;
     explicit_target.backend_kv_changes = complete.backend_kv_changes;
-    explicit_target.effect.removed     = checked_resource_difference(
+    // Tolerant subtraction: `checkpoint_drop_effect` is an optimisation detail,
+    // and under state-store saturation a decision can claim a drop larger than
+    // the effect it removes. Clamping keeps the plan conservative; throwing
+    // here turned one saturated store into a boundary exception, fail_all and
+    // a FAIL-STOP fleet outage (observed 2026-11-26 10:44: one underflow after
+    // 1,367 EVICT-FAIL no-victim state-image writes, engine dead 3.7 h).
+    explicit_target.effect.removed = positive_resource_difference(
         complete.effect.removed, complete.checkpoint_drop_effect.removed);
     explicit_target.effect.added =
-        checked_resource_difference(complete.effect.added, complete.checkpoint_drop_effect.added);
+        positive_resource_difference(complete.effect.added, complete.checkpoint_drop_effect.added);
     explicit_target.transfer_requirements = complete.transfer_requirements;
     explicit_target.shared_owner          = complete.shared_owner;
     explicit_target.id                    = explicit_pressure_identity(explicit_target);
@@ -826,6 +826,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
                       ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_6::DFlashDecodeIngress) +
                                                              sizeof(qwen3_6::DFlashDecodeEgress))
                       : std::nullopt),
+      seam_d2h_event_(device_in),
       context_source_ready_(device_in), context_completion_(device_in),
       context_transfer_timers_{CudaEventTimer(device_in, device_in.transfer_stream),
                                CudaEventTimer(device_in, device_in.transfer_stream),
@@ -893,6 +894,42 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         decoder->text_kv.execution_tables().logical_page_capacity());
     state_images =
         std::make_unique<qwen3_6::StateImageDevicePool>(backing, plan.persistent.state_images);
+    // Host KV pin FIRST: the WDDM/driver caps a SINGLE cudaMallocHost call at
+    // ~7.5 GB regardless of free RAM (probe-proven 2026-11-15: 7680+2340 in
+    // that order locks 9.8 GB total; the reverse order fails at KV 7168 — the
+    // first big call gets the full budget, later calls fit only what remains).
+    // The largest host allocation must therefore run before any other pin.
+    if (plan.context_cache.host_kv_capacity_bytes != 0) {
+        std::vector<HostKVPageLayout> layouts;
+        layouts.push_back(plan_host_kv_page_layout(decoder->text_kv.page_pool().geometry()));
+        if (const qwen3_6::PagedKVCache* backend = backend_kv_cache()) {
+            HostKVPageLayout backend_layout =
+                plan_host_kv_page_layout(backend->page_pool().geometry());
+            if (backend_layout != layouts.front()) { layouts.push_back(std::move(backend_layout)); }
+        }
+        StartupPhaseScope host_kv_phase(
+            startup_observer, StartupPhase::HostKvPin, StartupProgressUnit::Bytes,
+            static_cast<std::uint64_t>(plan.context_cache.host_kv_capacity_bytes));
+        host_kv_arena = std::make_unique<HostKVArena>(
+            plan.context_cache.host_kv_capacity_bytes,
+            std::span<const HostKVPageLayout>(layouts.data(), layouts.size()));
+        host_kv_phase.complete(
+            static_cast<std::uint64_t>(plan.context_cache.host_kv_capacity_bytes),
+            static_cast<std::uint64_t>(plan.context_cache.host_kv_capacity_bytes));
+        std::size_t minimum_stride = layouts.front().page_stride;
+        for (const HostKVPageLayout& layout : layouts) {
+            minimum_stride = std::min(minimum_stride, layout.page_stride);
+        }
+        const std::size_t extent_capacity =
+            plan.context_cache.host_kv_capacity_bytes / minimum_stride;
+        if (extent_capacity > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::overflow_error("Qwen3.6 Host KV extent capacity exceeds uint32");
+        }
+        if (extent_capacity != 0) {
+            host_kv_extents = std::make_unique<HostKVExtentStore>(
+                *host_kv_arena, static_cast<std::uint32_t>(extent_capacity));
+        }
+    }
     if (plan.context_cache.host_state_slots != 0) {
         const std::uint64_t host_state_bytes =
             static_cast<std::uint64_t>(state_images->host_layout().image_bytes) *
@@ -953,37 +990,9 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         pressure_backend_page_scratch_.resize(backend_kv_pages->capacity());
         pressure_backend_selected_pages_.reserve(backend_kv_pages->capacity());
     }
-    if (plan.context_cache.host_kv_capacity_bytes != 0) {
-        std::vector<HostKVPageLayout> layouts;
-        layouts.push_back(plan_host_kv_page_layout(decoder->text_kv.page_pool().geometry()));
-        if (const qwen3_6::PagedKVCache* backend = backend_kv_cache()) {
-            HostKVPageLayout backend_layout =
-                plan_host_kv_page_layout(backend->page_pool().geometry());
-            if (backend_layout != layouts.front()) { layouts.push_back(std::move(backend_layout)); }
-        }
-        StartupPhaseScope host_kv_phase(
-            startup_observer, StartupPhase::HostKvPin, StartupProgressUnit::Bytes,
-            static_cast<std::uint64_t>(plan.context_cache.host_kv_capacity_bytes));
-        host_kv_arena = std::make_unique<HostKVArena>(
-            plan.context_cache.host_kv_capacity_bytes,
-            std::span<const HostKVPageLayout>(layouts.data(), layouts.size()));
-        host_kv_phase.complete(
-            static_cast<std::uint64_t>(plan.context_cache.host_kv_capacity_bytes),
-            static_cast<std::uint64_t>(plan.context_cache.host_kv_capacity_bytes));
-        std::size_t minimum_stride = layouts.front().page_stride;
-        for (const HostKVPageLayout& layout : layouts) {
-            minimum_stride = std::min(minimum_stride, layout.page_stride);
-        }
-        const std::size_t extent_capacity =
-            plan.context_cache.host_kv_capacity_bytes / minimum_stride;
-        if (extent_capacity > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::overflow_error("Qwen3.6 Host KV extent capacity exceeds uint32");
-        }
-        if (extent_capacity != 0) {
-            host_kv_extents = std::make_unique<HostKVExtentStore>(
-                *host_kv_arena, static_cast<std::uint32_t>(extent_capacity));
-        }
-    }
+    // Host KV arena construction moved ABOVE the host state pin: the largest
+    // cudaMallocHost call must be the process's first (see the note at the top
+    // of this function's pin section).
 
     // L3 (disk) cold tier: opt-in, default off (empty path). Files are laid out
     // per KV-layout fingerprint so a different model/dtype/spec-backend never
@@ -1003,6 +1012,17 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         dko.backend_page_stride = backend_host_kv_page_stride;
         dko.state_page_stride   = state_images ? state_images->host_layout().image_bytes : 0;
         dko.capacity_bytes      = disk_capacity;
+        // Absolute main-family budget: NINFER_L3_MAIN_GIB (decimal GiB, e.g.
+        // 69.2). Overrides the 65% share for MainKV only; backend/state keep
+        // their share-derived budgets byte-identical, so their on-disk files
+        // and live chains survive a main-only resize.
+        if (const char* mg = std::getenv("NINFER_L3_MAIN_GIB"); mg != nullptr && *mg != 0) {
+            const double gib = std::strtod(mg, nullptr);
+            if (gib > 1.0) {
+                dko.main_budget_override =
+                    static_cast<std::size_t>(gib * 1073741824.0);
+            }
+        }
         dko.verify_crc          = true;
         try {
             disk_kv = std::make_unique<DiskKVBridge>(std::move(dko));
@@ -1030,10 +1050,11 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         if (main_scratch_layout != nullptr) {
             l3_kv_scratch = host_kv_arena->allocate(*main_scratch_layout, kL3ScratchPages);
             l3_kv_scratch_b = host_kv_arena->allocate(*main_scratch_layout, kL3ScratchPages);
-            // Dedicated two-page scratch for the prefill seam write: it must never contend
-            // with the shared seed/spill scratch a proactive owner spill may hold mid-batch
-            // while the next round's prefill runs.
-            l3_seam_scratch = host_kv_arena->allocate(*main_scratch_layout, 2U);
+            // Dedicated batch scratch for the prefill seam write: disjoint from
+            // seed/spill scratch so a proactive owner spill never contends with
+            // prefill, and sized to kSpillBatchMax so seam D2H runs in batches
+            // (1 sync per 32 pages instead of 1 sync per page).
+            l3_seam_scratch = host_kv_arena->allocate(*main_scratch_layout, kSpillBatchMax);
             // Dedicated one-batch scratch for the resumable owner spill's D2H
             // staging (kSpillBatchMax pages): disjoint from both seed slots, so
             // a spill's write jobs parked on QLC-stalled workers can never hold
@@ -1049,7 +1070,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
                 l3_backend_scratch_b =
                     host_kv_arena->allocate(*backend_scratch_layout, kL3ScratchPages);
                 l3_seam_backend_scratch =
-                    host_kv_arena->allocate(*backend_scratch_layout, 2U);
+                    host_kv_arena->allocate(*backend_scratch_layout, kSpillBatchMax);
                 l3_spill_backend_scratch =
                     host_kv_arena->allocate(*backend_scratch_layout, kSpillBatchMax);
             }
@@ -1057,6 +1078,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         l3_state_scratch = host_state_images->allocate();
         l3_state_scratch_b = host_state_images->allocate();
         l3_state_spill_scratch = host_state_images->allocate();
+        l3_state_spill_scratch2 = host_state_images->allocate();
         disk_kv_logf('I', "l3-restore", "scratch reserved | kv=%d backend=%d state=%d spill=%d",
                      static_cast<int>(l3_kv_scratch.has_value()),
                      static_cast<int>(l3_backend_scratch.has_value()),
@@ -1148,6 +1170,13 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
 }
 
 ProgramImplCore::~ProgramImplCore() noexcept {
+    for (auto& transaction : materializations_) {
+        if (transaction && transaction->seed_result.valid()) {
+            transaction->seed_stop.request_stop();
+            transaction->seed_result.wait();
+            release_materialization_l3_pins(*transaction);
+        }
+    }
     // Retired proactive works still borrow host extents/scratch through their
     // accepted write tickets; dropping them without cleanup would let the
     // in-flight writes read freed host memory. cleanup_owner_spill drains.
@@ -1432,6 +1461,7 @@ std::optional<AdmissionCandidate> ProgramImplCore::inspect_admission(
         mix(transfer.payload_bytes);
         mix(transfer.copy_operations);
     }
+    mix(identity_work.disk_restore_bytes);
     mix(static_cast<std::uint8_t>(plan->impl_->identity_assessment.physical_status));
     plan->impl_->identity_assessment.assessment_digest = digest;
     return plan;
@@ -1751,10 +1781,12 @@ std::optional<qwen3_6::detail::PressureDecision> ProgramImplCore::inspect_pressu
         option.state_changes      = current->state_changes;
         option.main_kv_changes    = current->main_kv_changes;
         option.backend_kv_changes = current->backend_kv_changes;
-        option.effect.removed     = checked_resource_difference(
+        // Same tolerance as explicit_pressure_target: a saturated state store
+        // must degrade the plan, never fail the engine.
+        option.effect.removed = positive_resource_difference(
             current->effect.removed, current->checkpoint_drop_effect.removed);
-        option.effect.added          = checked_resource_difference(current->effect.added,
-                                                                   current->checkpoint_drop_effect.added);
+        option.effect.added = positive_resource_difference(current->effect.added,
+                                                           current->checkpoint_drop_effect.added);
         option.transfer_requirements = current->transfer_requirements;
     }
     const std::size_t initial_actions = option.state_changes.size() +
@@ -3144,7 +3176,9 @@ void ProgramImplCore::cleanup_owner_spill(OwnerSpillProgress& p) noexcept {
         p.copy_done.reset();
         p.ticket.reset();
         p.bytes = {};
+        p.borrowed_host_state = false;
         p.state_scratch_lease.reset(); // All accepted borrows above are terminal.
+        p.kv_scratch_lease.reset();
         p.ready = p.probed = p.writing = false;
     } catch (...) { std::terminate(); }
 }
@@ -3201,8 +3235,10 @@ bool ProgramImplCore::progress_owner_spill(SequenceState& sequence, OwnerSpillPr
     const bool seam = sequence.rewrite_checkpoint.valid && sequence.rewrite_state &&
         sequence.rewrite_checkpoint.frontier != 0 &&
         sequence.rewrite_checkpoint.frontier < sequence.execution_frontier;
-    // Bounded scheduler work: at most 8 transitions / 2ms, plus one synchronous bounded D2H.
-    for (unsigned budget = 0; budget < 8 && std::chrono::steady_clock::now() < until; ++budget) {
+    // Bounded scheduler work: up to 16 transitions / 2ms (fast in-memory dedupe
+    // scans 512 pages per transition so a 4096-page all-dup victim finishes in
+    // one sub-millisecond visit instead of 104 async queue round-trips).
+    for (unsigned budget = 0; budget < 16 && std::chrono::steady_clock::now() < until; ++budget) {
         // r7: one probe for a complete bounded chain batch, then one D2H
         // for its device misses. No cursor/stage advance until all borrows ack.
         if (!p.batch_ids.empty()) {
@@ -3236,6 +3272,12 @@ bool ProgramImplCore::progress_owner_spill(SequenceState& sequence, OwnerSpillPr
                 // cannot recycle a page the copy is still reading.
                 if (p.failed) { return false; }
                 if (!p.copy_done) {
+                    if (devices && !p.kv_scratch_lease) {
+                        auto& lease = p.batch_kind == DiskKVKind::BackendKV
+                                          ? l3_backend_kv_spill_lease : l3_main_kv_spill_lease;
+                        p.kv_scratch_lease = lease.try_acquire();
+                        if (!p.kv_scratch_lease) { return false; }
+                    }
                     std::vector<LogicalKVPageHandle> device_pins;
                     device_pins.reserve(devices);
                     p.batch_pages.reserve(missing.size());
@@ -3298,7 +3340,10 @@ bool ProgramImplCore::progress_owner_spill(SequenceState& sequence, OwnerSpillPr
             });
             if (result == OwnerSpillBatch::Result::Failed) p.failed = true;
             if (result != OwnerSpillBatch::Result::Complete) return false;
-            p.page += static_cast<std::uint32_t>(p.batch_ids.size());
+            p.page = p.batch_page_end != 0
+                         ? p.batch_page_end
+                         : (p.page + static_cast<std::uint32_t>(p.batch_ids.size()));
+            p.batch_page_end = 0;
             cleanup_owner_spill(p);
             continue;
         }
@@ -3387,26 +3432,79 @@ bool ProgramImplCore::progress_owner_spill(SequenceState& sequence, OwnerSpillPr
             p.batch_kind = kind;
             p.batch_stride = backend ? backend_host_kv_page_stride : text_host_kv_page_stride;
             p.pinned_store = pages;
-            // Complete the bounded scan before returning to the drain phase.
-            // Main/backend, host/device, and final partial chain pages share a
-            // probe, but never cross the stage boundary into tails or state.
-            for (std::uint32_t page = p.page;
-                 page < count && p.batch_ids.size() < kDiskKVProbeBatchMax; ++page) {
-                if (!addresses || !pages || !runtime_support::owner_spill_page_mapped(
-                        page, addresses->mapped_pages(address))) {
-                    p.failed = true; return false;
+            // Fast in-memory dedupe: DiskKVStore::index_ is pure RAM (~50 ns/page).
+            // Previously, every 32 pages took an async probe round-trip through the
+            // write-worker queue and yielded the scheduler boundary — 104 round-trips
+            // (1-4.4 s, or 30 s under write pressure) to scan a 3320-page victim that
+            // was 99% already on disk. Scan up to 512 pages synchronously under one
+            // store lock, skipping duplicates immediately and batching ONLY genuinely
+            // missing pages (up to kDiskKVProbeBatchMax) for D2H + disk write.
+            constexpr std::uint32_t kSyncProbeChunk = 512U;
+            std::vector<DiskKVIdentity> scan_ids;
+            std::vector<LogicalKVPageHandle> scan_logical;
+            std::vector<std::size_t> missing_in_chunk;
+            scan_ids.reserve(kSyncProbeChunk);
+            scan_logical.reserve(kSyncProbeChunk);
+            missing_in_chunk.reserve(kDiskKVProbeBatchMax);
+            std::uint32_t cursor = p.page;
+            while (cursor < count && p.batch_ids.size() < kDiskKVProbeBatchMax &&
+                   std::chrono::steady_clock::now() < until) {
+                const std::uint32_t chunk_end = std::min(count, cursor + kSyncProbeChunk);
+                scan_ids.clear();
+                scan_logical.clear();
+                for (std::uint32_t page = cursor; page < chunk_end; ++page) {
+                    if (!addresses || !pages || !runtime_support::owner_spill_page_mapped(
+                            page, addresses->mapped_pages(address))) {
+                        p.failed = true; return false;
+                    }
+                    const auto h = addresses->logical_page(address, page);
+                    const auto required = runtime_support::owner_spill_required_columns(
+                        frontier, page, kPagedKVPageSize);
+                    const auto f = page * kPagedKVPageSize + required;
+                    if (!runtime_support::owner_spill_page_committed(required, pages->committed_columns(h)) ||
+                        !runtime_support::owner_spill_digest_available(f, sequence.prefix_digests.size())) {
+                        p.failed = true; return false;
+                    }
+                    const auto digest = sequence.prefix_digests.at(f);
+                    scan_ids.push_back(DiskKVIdentity{.lo=digest[0], .hi=digest[1], .tag=tag, .frontier=f});
+                    scan_logical.push_back(h);
                 }
-                const auto h = addresses->logical_page(address, page);
-                const auto required = runtime_support::owner_spill_required_columns(
-                    frontier, page, kPagedKVPageSize);
-                const auto f = page * kPagedKVPageSize + required;
-                if (!runtime_support::owner_spill_page_committed(required, pages->committed_columns(h)) ||
-                    !runtime_support::owner_spill_digest_available(f, sequence.prefix_digests.size())) {
-                    p.failed = true; return false;
+                const std::size_t present =
+                    disk_kv->probe_batch_sync(scan_ids, kind, missing_in_chunk);
+                if (missing_in_chunk.empty()) {
+                    p.saved += present;
+                    p.dedup += present;
+                    cursor = chunk_end;
+                    if (p.batch_ids.empty()) { p.page = cursor; }
+                    continue;
                 }
-                const auto digest = sequence.prefix_digests.at(f);
-                p.batch_ids.push_back(DiskKVIdentity{.lo=digest[0], .hi=digest[1], .tag=tag, .frontier=f});
-                p.batch_logical.push_back(h);
+                // Walk this chunk up to the point where batch_ids fills kDiskKVProbeBatchMax.
+                std::size_t mpos = 0;
+                std::uint32_t stopped_at = chunk_end;
+                for (std::size_t idx = 0; idx < scan_ids.size(); ++idx) {
+                    if (mpos < missing_in_chunk.size() && missing_in_chunk[mpos] == idx) {
+                        if (p.batch_ids.size() >= kDiskKVProbeBatchMax) {
+                            stopped_at = cursor + static_cast<std::uint32_t>(idx);
+                            break;
+                        }
+                        p.missing.push_back(p.batch_ids.size());
+                        p.batch_ids.push_back(scan_ids[idx]);
+                        p.batch_logical.push_back(scan_logical[idx]);
+                        ++mpos;
+                    } else {
+                        ++p.saved;
+                        ++p.dedup;
+                    }
+                }
+                cursor = stopped_at;
+                if (p.batch_ids.size() >= kDiskKVProbeBatchMax) { break; }
+            }
+            if (!p.batch_ids.empty()) {
+                p.classified = true;
+                p.batch_page_end = cursor;
+            } else {
+                p.page = cursor;
+                if (p.page >= count) { next_stage(); }
             }
             continue;
         }
@@ -3475,8 +3573,13 @@ bool ProgramImplCore::progress_owner_spill(SequenceState& sequence, OwnerSpillPr
             p.probed = true;
         }
         if (!p.probed) {
-            p.ticket = disk_kv->try_probe(id, kind);
-            return false; // dedupe BEFORE any D2H; Busy preserves cursor/owner
+            if (disk_kv->contains(id, kind)) {
+                (void)disk_kv->touch_lru(id, kind);
+                ++p.dedup;
+                complete(SpillStatus::Present);
+                continue;
+            }
+            p.probed = true;
         }
         if (p.copy_done) {
             if (!p.copy_done->ready()) { return false; }
@@ -3495,11 +3598,10 @@ bool ProgramImplCore::progress_owner_spill(SequenceState& sequence, OwnerSpillPr
                 }
                 const auto stride = static_cast<std::size_t>(state_images->host_layout().image_bytes);
                 if (const auto view = state_store->host_view(handle)) {
-                    // Fixed host slots do not compact. This catalogued victim is
-                    // exclusively claimed by the global context transaction; active
-                    // work cannot mutate it, and abort waits for its ticket before
-                    // returning the claim. The borrow therefore lasts through ack.
+                    // The owner claim keeps this fixed Host slot live through
+                    // the disk acknowledgement.
                     p.bytes = {view->data, stride}; p.ready = true;
+                    p.borrowed_host_state = true;
                 } else {
                 if (!l3_state_spill_scratch) { p.failed = true; return false; }
                 if (!p.state_scratch_lease) {
@@ -3539,9 +3641,12 @@ bool ProgramImplCore::progress_owner_spill(SequenceState& sequence, OwnerSpillPr
                     // Chain pages are handled by the bounded batch above.
                     // Seam tails are single pages: keep the one-shot flow.
                     if (!pages->can_pin_source(logical)) { return false; }
-                    pages->pin_source(logical); p.pinned_store = pages; p.pinned_page = logical;
                     auto& scratch = backend ? l3_spill_backend_scratch : l3_spill_scratch;
                     if (!scratch) { p.failed = true; return false; }
+                    auto& lease = backend ? l3_backend_kv_spill_lease : l3_main_kv_spill_lease;
+                    p.kv_scratch_lease = lease.try_acquire();
+                    if (!p.kv_scratch_lease) { return false; }
+                    pages->pin_source(logical); p.pinned_store = pages; p.pinned_page = logical;
                     auto view = host_kv_arena->writable_view(*scratch).subview(0, 1);
                     const auto physical = pages->physical(logical);
                     if (!pages->physical_pool().spill_copy_to_host({&physical, 1}, view,
@@ -3574,7 +3679,7 @@ bool ProgramImplCore::progress_owner_spill(SequenceState& sequence, OwnerSpillPr
     return p.stage == 9;
 }
 
-void ProgramImplCore::spill_dying_owner_pages(SequenceState& sequence) {
+void ProgramImplCore::spill_dying_owner_pages(SequenceState& sequence, OwnerReleaseCause cause) {
     if (disk_kv == nullptr || !sequence.kv || !host_kv_extents || !text_kv_addresses ||
         !text_kv_pages) {
         return;
@@ -3661,11 +3766,12 @@ void ProgramImplCore::spill_dying_owner_pages(SequenceState& sequence) {
                     }
                 }
                 if (!ok) {
-                    // DIAG: why the prefix ended here (data-loss triage).
                     disk_kv_logf('W', "l3-spill",
-                            "break kind=%d | p=%u fr=%u comm=%u host=%d dev=%d pin=%d "
+                            "break kind=%d | reason=%s p=%u fr=%u comm=%u host=%d dev=%d pin=%d "
                             "ext=%u/%u spilled=%u",
-                            static_cast<int>(kind), p, page_frontier,
+                            static_cast<int>(kind),
+                            cause == OwnerReleaseCause::EngineFailure ? "fail_all" : "unreadable-page",
+                            p, page_frontier,
                             pages.committed_columns(logical),
                             static_cast<int>(pages.host_resident(logical)),
                             static_cast<int>(pages.device_resident(logical)),
@@ -3772,9 +3878,19 @@ void ProgramImplCore::spill_dying_owner_pages(SequenceState& sequence) {
                                               .hi       = fdigest[1],
                                               .tag      = tag,
                                               .frontier = F};
-                    (void)disk_kv->spill_page_async(fid, DiskKVKind::StateImage,
-                                                    std::span<const std::byte>(view->data, stride),
-                                                    /*wait_for_slot=*/true);
+                    const bool seam_state_ok = disk_kv->spill_page_async_bounded(
+                        fid, DiskKVKind::StateImage,
+                        std::span<const std::byte>(view->data, stride),
+                        std::chrono::milliseconds(200));
+                    if (!seam_state_ok) {
+                        // Best-effort anchor: a saturated disk must never block
+                        // the request path (see spill_page_async_bounded). The
+                        // tail page writes below stay bounded as well (200 ms
+                        // instead of the 5 s owner-death deadline) so this
+                        // block can never hold the boundary for seconds.
+                        disk_kv_logf('W', "l3-seam",
+                                     "seam state dropped | frontier=%u | ring saturated", F);
+                    }
                     // Seam-tail KV page keyed at digest(F) (F is rarely page-aligned;
                     // the seed reads pages [0, F/64) as full pages plus this partial).
                     const std::uint32_t seam_page  = F / static_cast<std::uint32_t>(kPagedKVPageSize);
@@ -3789,7 +3905,7 @@ void ProgramImplCore::spill_dying_owner_pages(SequenceState& sequence) {
                         std::memcpy(scratch.data(), page_view.data(), text_host_kv_page_stride);
                         (void)disk_kv->spill_page_wait(
                             fid, DiskKVKind::MainKV, std::span<const std::byte>(scratch),
-                            std::chrono::milliseconds(5000));
+                            std::chrono::milliseconds(200));
                         seam_tail_spilled = true;
                     } else if (text_kv_pages->device_resident(logical) &&
                                text_kv_pages->can_pin_source(logical)) {
@@ -3817,7 +3933,7 @@ void ProgramImplCore::spill_dying_owner_pages(SequenceState& sequence) {
                                             text_host_kv_page_stride);
                                 (void)disk_kv->spill_page_wait(
                                     fid, DiskKVKind::MainKV, std::span<const std::byte>(scratch),
-                                    std::chrono::milliseconds(5000));
+                                    std::chrono::milliseconds(200));
                                 seam_tail_spilled = true;
                             } catch (...) {
                                 // Checked copy has drained before unwinding.
@@ -3855,7 +3971,7 @@ void ProgramImplCore::spill_dying_owner_pages(SequenceState& sequence) {
                                             backend_host_kv_page_stride);
                                 (void)disk_kv->spill_page_wait(
                                     bid, DiskKVKind::BackendKV, std::span<const std::byte>(scratch),
-                                    std::chrono::milliseconds(5000));
+                                    std::chrono::milliseconds(200));
                                 backend_tail_spilled = true;
                             } else if (backend_kv_pages->device_resident(blogical) &&
                                        backend_kv_pages->can_pin_source(blogical)) {
@@ -3886,7 +4002,7 @@ void ProgramImplCore::spill_dying_owner_pages(SequenceState& sequence) {
                                         (void)disk_kv->spill_page_wait(
                                             bid, DiskKVKind::BackendKV,
                                             std::span<const std::byte>(scratch),
-                                            std::chrono::milliseconds(5000));
+                                            std::chrono::milliseconds(200));
                                         backend_tail_spilled = true;
                                     } catch (...) {
                                         // Checked copy has drained before unwinding.
@@ -3906,518 +4022,244 @@ void ProgramImplCore::spill_dying_owner_pages(SequenceState& sequence) {
     }
     }
 
-void ProgramImplCore::poll_seed_batch(
-    MaterializationTransaction::SeedProgress& progress,
-    std::chrono::steady_clock::time_point now) noexcept {
-    if (progress.batch.empty()) { return; }
-    auto aggregate = DiskReadResult::Success;
-    for (const auto& ticket : progress.batch) {
-        const auto result = DiskKVBridge::poll(ticket, now, l3_queue_deadline());
-        if (result == DiskReadResult::Pending) { return; }   // aggregate stays Pending
-        if (result != DiskReadResult::Success) { aggregate = result; }
-    }
-    if (aggregate != DiskReadResult::Success) {
-        // Forensics: an expired ticket means the queue never moved (all workers wedged),
-        // distinct from a real read miss.
-        progress.reason = "kv-read-queue-deadline";
-    }
-    if (progress.read) { progress.read->result.store(aggregate, std::memory_order_release); }
-    progress.batch.clear();
-}
-
-bool ProgramImplCore::progress_disk_seed(SequenceState& sequence,
-                                         MaterializationTransaction& transaction,
-                                         std::uint32_t decode_ready) {
-    auto& progress = transaction.seed;
-    auto& staged = *transaction.staged_prefill;
-    if (progress.done) { return true; }
-    // NOTE: a wall-clock budget on the restore was tried and REVERTED. Aborting a
-    // restore mid-flight changes the transaction's result in a way the manager's
-    // planned actions do not expect, and production hit
-    // `materialization result is not action aligned` -> engine fail-all. With the
-    // store on a VM-internal disk (2.9GB/s cold, 7-8GB/s cached) a 3.4GB chain
-    // restores in ~1.2s, so the slow-cold-read case this guarded no longer exists.
-    if (progress.started.time_since_epoch().count() == 0) {
-        progress.started = std::chrono::steady_clock::now();
-        disk_kv_logf('I', "l3-seed-yield",
-                     "seed begin | lane=%u phase=%u slot=%u", sequence.lane,
-                     progress.phase, transaction.slot);
-    }
-    // Slow-restore heartbeat: a healthy restore logs its yield line in well
-    // under ten seconds even under load, so anything past a minute is
-    // forensics for a wedged store read (the serve-level stall sentinel is
-    // the recovery path; there is no in-transaction abort).
-    {
-        const auto now = std::chrono::steady_clock::now();
-        const auto elapsed = now - progress.started;
-        if (elapsed > std::chrono::seconds(60) &&
-            (progress.last_beat.time_since_epoch().count() == 0 ||
-             now - progress.last_beat > std::chrono::seconds(30))) {
-            progress.last_beat = now;
-            const auto live = disk_kv ? disk_kv->live_state() : DiskKVBridge::LiveState{};
-            disk_kv_logf('W', "l3-seed-yield",
-                         "slow | lane=%u phase=%u page=%u elapsed_ms=%lld batch=%zu "
-                         "batch_open=%d read=%d topup=%u | bridge seed_q=%zu prio=%zu q=%zu "
-                         "ifl=%zu ifr=%zu pw=%zu breaker=%d",
-                         sequence.lane, progress.phase, progress.page,
-                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                             elapsed).count()),
-                         progress.batch.size(),
-                         static_cast<int>(progress.batch_open),
-                         static_cast<int>(progress.read != nullptr),
-                         progress.topup_visits,
-                         live.seed_q, live.prio_q, live.q,
-                         live.in_flight, live.in_flight_reads, live.promise_wait_reads,
-                         static_cast<int>(live.breaker_tripped));
-        }
-    }
-    poll_seed_batch(progress, std::chrono::steady_clock::now());
-    const auto fail = [&]() {
-        progress.failing = true;
-        // Drain in-flight restore H2D on the transfer stream before the rollback
-        // frees/recycles destination pages: a landing stale copy must never
-        // overwrite a page another lane has already reallocated on device.stream.
-        if (device.transfer_stream != nullptr) {
-            const auto h2d_drained = cudaStreamSynchronize(device.transfer_stream);
-            if (h2d_drained != cudaSuccess) {
-                disk_kv_logf('E', "l3-seed-yield",
-                             "h2d drain failed: %s | restart required",
-                             cudaGetErrorString(h2d_drained));
-                fflush(stderr);
-                std::_Exit(70);   // device state can no longer be trusted
-            }
-        }
-        // An accepted CPU borrow is irrevocable. Do not release the lease or
-        // owner on an exception until its terminal acquire acknowledgement.
-        poll_seed_batch(progress, std::chrono::steady_clock::now());
-        if (progress.read &&
-            DiskKVBridge::poll(progress.read, std::chrono::steady_clock::now(),
-                               l3_queue_deadline()) == DiskReadResult::Pending) {
-            return false;
-        }
-        progress.read.reset();
-        const auto drained = cudaStreamSynchronize(device.stream);
-        if (drained != cudaSuccess) {
-            disk_kv_logf('E', "l3-seed-yield", "drain failed: %s | restart required", cudaGetErrorString(drained));
-            fflush(stderr); std::_Exit(70);
-        }
-        // Partial state H2D/commit must not become the initial recurrent state
-        // for full prefill. This is rollback, not a second prepare_sequence.
-        try {
-            ordered_reset(sequence);
-            commit_sequence_kv(sequence, 0, 0);
-        } catch (...) {
-            disk_kv_logf('E', "l3-seed-yield", "rollback failed | restart required");
-            fflush(stderr); std::_Exit(70);
-        }
-        const auto reset_drained = cudaStreamSynchronize(device.stream);
-        if (reset_drained != cudaSuccess) { fflush(stderr); std::_Exit(70); }
-        sequence.text_kv_valid = sequence.mtp_kv_valid = 0;
-        sequence.tail_hidden_valid = false;
-        staged.base = staged.cursor = 0;
-        progress.success = false;
-        progress.done = true;
-        // Bridge scratch barrier: the seed failure may have abandoned in-flight
-        // bridge read jobs that still target the shared l3 scratch. Block until
-        // every queued/in-flight job completes so the next seed's fill_batch
-        // cannot race a stale pread writing into the same pinned bytes.
-        if (disk_kv) { disk_kv->wait_idle(); }
-        progress.state_scratch_lease.reset();
-        staged.advertised_base = 0;
-        disk_kv_logf('W', "l3-seed-yield",
-                "lane=%u phase=%u page=%u | reason=%s elapsed_ms=%lld | honest full recompute",
-                sequence.lane, progress.phase, progress.page, progress.reason,
-                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now()-progress.started).count()));
-        return true;
+void ProgramImplCore::start_disk_seed(const SequenceState& sequence,
+                                      MaterializationTransaction& transaction) {
+    struct KvInput {
+        const DeviceKVPagePool* pool = nullptr;
+        HostKVAllocationView scratch;
+        std::vector<DeviceKVPageHandle> pages;
     };
-    if (progress.failing) { return fail(); }
-    // Volume circuit breaker + submission-livelock deadline: with nothing in
-    // flight (no state read, no open batch) AND no progress for a whole queue
-    // deadline, submissions are livelocked (every worker wedged or the breaker
-    // tripped) - degrade to an honest full recompute instead of spinning.
-    // Stagnation is measured from the last active visit, NOT from seed start:
-    // a restore reading its own chain's in-flight checkpoint advances slowly
-    // (its reads wait for the promised writes) and must not be killed at a
-    // between-batch instant - that misfire tripped the breaker and 503-stormed
-    // every queued request.
-    {
-        const auto now = std::chrono::steady_clock::now();
-        const bool nothing_in_flight = !progress.read && progress.batch.empty() &&
-                                       progress.batch_pages == 0;
-        const auto last_active = progress.last_active.time_since_epoch().count() == 0
-                                     ? progress.started
-                                     : progress.last_active;
-        if (progress.phase < 3 && nothing_in_flight &&
-            (now - last_active > l3_queue_deadline() ||
-             (disk_kv != nullptr && disk_kv->volume_breaker_tripped()))) {
-            if (disk_kv != nullptr && disk_kv->volume_breaker_tripped()) {
-                progress.reason = "volume-breaker";
-            } else {
-                progress.reason = "seed-submit-deadline";
-                if (disk_kv != nullptr) {
-                    disk_kv->trip_volume_breaker(std::chrono::seconds(30));
-                }
-            }
-            return fail();
+    std::array<KvInput, 2> kv;
+    const bool second = transaction.slot != 0;
+    const auto bind_kv = [&](std::size_t family, const auto& arena, const auto& addresses,
+                             auto& scratch, auto address) {
+        auto& input = kv[family];
+        input.pool = &arena->physical_pool();
+        input.scratch = host_kv_arena->writable_view(*scratch);
+        const std::size_t count = transaction.l3_read_pins[family].size();
+        input.pages.reserve(count);
+        for (std::uint32_t page = 0; page < count; ++page) {
+            input.pages.push_back(arena->physical(addresses->logical_page(address, page)));
         }
-        if (!nothing_in_flight) { progress.last_active = now; }
-    }
-    try {
-    NINFER_SEED_STAGE("progress");
-    const auto E = transaction.l3_restore_frontier.value_or(0);
-    if (!disk_kv || !disk_kv_restore || !sequence.kv || !host_state_images ||
-        !l3_state_scratch || !l3_kv_scratch ||
-        (transaction.slot != 0 && (!l3_state_scratch_b || !l3_kv_scratch_b)) ||
-        !state_images || !host_kv_arena ||
-        E == 0 || E > staged.prompt_tokens || E > transaction.prefix_digests.size() ||
-        staged.prompt.has_media() || staged.vision ||
-        (speculative_backend != SpeculativeBackend::None &&
-         speculative_backend != SpeculativeBackend::Mtp)) { return fail(); }
-    for (const auto& group : staged.capture_groups) {
-        if (group.frontier < E) { return fail(); }
-    }
-    const std::uint32_t tag = static_cast<std::uint32_t>(speculative_backend) |
-        (static_cast<std::uint32_t>(proposal_head) << 8U) |
-        (static_cast<std::uint32_t>(kv_storage) << 16U);
-    const auto identity = [&](std::uint32_t frontier) {
-        const auto digest = transaction.prefix_digests.at(frontier);
-        return DiskKVIdentity{.lo=digest[0], .hi=digest[1], .tag=tag, .frontier=frontier};
+        input.pool->validate_restore_destination(input.pages);
     };
-    const auto read = [&](const DiskKVIdentity& id, DiskKVKind kind, std::span<std::byte> dst) {
-        NINFER_SEED_STAGE("read_submit");
-        progress.read = disk_kv->try_read_priority(id, kind, dst);
-        if (!progress.read) {
-            // Forensics: a refused seed read stalls the whole materialization
-            // silently - name the refusal every time it happens.
-            disk_kv_logf('W', "l3-seed-yield",
-                         "read refused | kind=%u frontier=%u | admission budget or shutdown",
-                         static_cast<unsigned>(kind), id.frontier);
-        }
-        NINFER_SEED_STAGE("read_accepted");
-    };
-    // Each invocation submits or polls ONE CPU read. No store locks on the
-    // scheduler. Scratch ownership is the single context transaction's lifetime.
-    //
-    // Phase order is deliberate: KV pages FIRST (0,1), the state image LAST
-    // (2). The probe may select a frontier whose state image is a SUBMITTED
-    // write still in flight (the promise set makes contains() optimistic);
-    // a 146 MiB state write takes up to ~30s on this QLC volume while a KV
-    // restore takes 1-3s, so restoring KV first lets the state write land
-    // during the KV phase - the state read then finds it on disk (or waits
-    // out the remaining promise window) instead of failing the whole
-    // restore into a 40-50s full recompute (observed: mixed-load windows
-    // where every round recomputed 100K+ tokens because the state read
-    // raced its own checkpoint).
-    if (progress.phase == 0 || progress.phase == 1) {
-        const bool backend = progress.phase == 1;
-        const auto frontier = backend ? backend_frontier_at(speculative_backend, E) : E;
-        if ((backend && speculative_backend != SpeculativeBackend::Mtp) ||
-            progress.page == kv_pages_for_frontier(frontier)) {
-            ++progress.phase;
-            progress.page = 0;
-            return false;
-        }
-        auto* pages = backend ? backend_kv_pages.get() : text_kv_pages.get();
-        auto* addresses = backend ? backend_kv_addresses.get() : text_kv_addresses.get();
-        auto& scratch = backend ? (transaction.slot != 0 ? l3_backend_scratch_b
-                                                         : l3_backend_scratch)
-                                : (transaction.slot != 0 ? l3_kv_scratch_b
-                                                         : l3_kv_scratch);
-        if (!pages || !addresses || !scratch || (backend && !sequence.kv->backend)) {
-            progress.reason = "kv-scratch-missing";
-            return fail();
-        }
-        const auto address = backend ? *sequence.kv->backend : sequence.kv->text;
-        const auto* layout = host_kv_arena->layout_for(pages->physical_pool().geometry());
-        if (!layout || progress.page >= addresses->mapped_pages(address)) { progress.reason = "mapping"; return fail(); }
-        // Read a whole scratch-full of pages per visit and copy each completed
-        // prefix back as it lands (copy_ready_prefix below). One page per visit
-        // throttled the restore to the scheduler cadence (~1461 visits, ~52s for
-        // a 93K-token prompt) - slower than recomputing it; one whole-batch H2D
-        // after the batch drained then became the next ceiling: the copy
-        // serialized behind the slowest read of ~128 (a cold volume's p90-p99 is
-        // 10-100ms, paid once per batch) and idled both the disk and the bridge
-        // workers for the copy plus sync (strace: workers ~97% idle across those
-        // windows; a warm restore spent ~20ms per batch copying and ~0.05ms
-        // reading). The prefix pipeline keeps reads in flight continuously and
-        // overlaps the H2D with them; the batch-end sync only re-arms the
-        // scratch, and the submit of the NEXT batch still happens before
-        // returning to the scheduler.
-        const auto total = kv_pages_for_frontier(frontier);
-        const auto kind = backend ? DiskKVKind::BackendKV : DiskKVKind::MainKV;
-        // Top up the scratch, then CLOSE the batch only once it is full or the
-        // family is exhausted. The disk bridge's queue is shared with the
-        // on-demand spill flood, so a full 128-page batch rarely lands in one
-        // submission. Closing a short batch there cost the whole pipeline: batches
-        // averaged 37 pages (~80 batches instead of 23) and a 93K restore ran at
-        // ~700MB/s instead of the ~2.3GB/s path floor. Nothing is polled until the
-        // batch is closed, and a batch that adds nothing for several visits is
-        // closed anyway so a permanently saturated queue cannot wedge the restore.
-        const auto fill_batch = [&]() {
-            progress.batch.reserve(kL3ScratchPages);
-            while (progress.batch_pages < kL3ScratchPages && progress.page + progress.batch_pages < total) {
-                const auto index = progress.page + progress.batch_pages;
-                const auto F = std::min((index+1U)*std::uint32_t(kPagedKVPageSize), frontier);
-                const auto slot = host_kv_arena->writable_view(*scratch).subview(progress.batch_pages, 1);
-                // PRIORITY lane: this is the request path. The maintenance jobs sit
-                // in the same lane, while the ordinary queue carries the on-demand
-                // spill flood - a normal-lane read lands behind that flood and the
-                // batch shrinks to whatever the queue admits.
-                auto ticket = disk_kv->try_read_priority(identity(F), kind, {slot.data(), layout->page_stride});
-                if (!ticket) { break; }   // queue full: keep the pages already accepted
-                progress.batch.push_back(std::move(ticket));
-                ++progress.batch_pages;
-            }
-        };
-        const auto close_batch = [&]() {
-            if (progress.batch_pages == 0) { return false; }
-            if (progress.batch_pages < kL3ScratchPages && progress.page + progress.batch_pages < total
-                && progress.topup_visits < 3) {
-                return false;   // still short: top up on a later visit
-            }
-            progress.topup_visits = 0;
-            progress.batch_open = true;
-            progress.batches += 1;
-            progress.max_batch = std::max(progress.max_batch, progress.batch_pages);
-            progress.copied_pages = 0;
-            // Destinations are resolvable at submit time; building them here lets
-            // the pipelined copy below fire without a second resolution pass.
-            progress.batch_destinations.clear();
-            for (std::uint32_t i = 0; i < progress.batch_pages; ++i) {
-                progress.batch_destinations.push_back(
-                    pages->physical(addresses->logical_page(address, progress.page + i)));
-            }
-            progress.read = std::make_shared<ReadCompletion>();
-            return true;
-        };
-        // Pipelined H2D: issue the device copy for every prefix of completed
-        // reads the moment it extends, instead of after the whole batch drains.
-        // The old whole-batch copy serialized behind the slowest read of the
-        // batch (a cold volume's p90-p99 is 10-100ms, paid ~8 waves deep) and
-        // idled the disk for the copy plus sync; strace showed the bridge
-        // workers ~97% idle across those windows. A failed or expired read
-        // stops the prefix (the aggregate failure path owns the rollback; a
-        // garbage copy landing before it is harmless). MUST run before
-        // poll_seed_batch: the aggregate poll clears the ticket vector once
-        // every read is terminal, and the prefix walk indexes that vector.
-        const auto copy_ready_prefix = [&]() {
-            if (!progress.batch_open) { return; }
-            const auto now = std::chrono::steady_clock::now();
-            const std::uint32_t limit =
-                std::min<std::uint32_t>(progress.batch_pages,
-                                        static_cast<std::uint32_t>(progress.batch.size()));
-            // Tickets cleared under us (an aggregate poll folded the batch while
-            // copied_pages lags, e.g. deadline-folded reads under queue
-            // saturation): the terminal branch owns the tail - a Success
-            // aggregate guarantees every read landed, a failure resets the
-            // batch. Clamping prefix down to limit here would make
-            // count = prefix - copied_pages underflow (63 production seed
-            // failures), so step aside instead.
-            if (limit <= progress.copied_pages) { return; }
-            std::uint32_t prefix = progress.copied_pages;
-            while (prefix < limit) {
-                const auto result = DiskKVBridge::poll(progress.batch[prefix], now, l3_queue_deadline());
-                if (result != DiskReadResult::Success) { break; }
-                ++prefix;
-            }
-            if (prefix == progress.copied_pages) { return; }
-            const std::uint32_t count = prefix - progress.copied_pages;
-            // H2D on the dedicated transfer stream: decode kernels stay on
-            // device.stream, so the restore's bulk copies overlap decode on the
-            // DMA engine instead of serializing every decode step behind them
-            // (device.stream sharing throttled decode to ~50% during restores).
-            // Consumers are safe: the restored pages belong to the not-yet-
-            // admitted materializing sequence, and both completion and failure
-            // paths synchronize this stream before anything else touches them.
-            pages->physical_pool().copy_from_host(
-                host_kv_arena->view(*scratch).subview(progress.copied_pages, count),
-                std::span<const DeviceKVPageHandle>(progress.batch_destinations.data() + progress.copied_pages,
-                                                    count),
-                device.transfer_stream);
-            progress.copied_pages = prefix;
-        };
-        if (!progress.batch_open) {
-            fill_batch();
-            if (!close_batch()) { ++progress.topup_visits; return false; }
-        }
-        // Budget-limited self-drain. A batch's store reads take ~66ms plus ~21ms
-        // of H2D while a loaded scheduling step is ~170ms, so one-batch-per-visit
-        // left the disk idle for most of every step and stretched a 27-batch
-        // restore to ~4.6s regardless of I/O speed. Two regimes:
-        //   decode ready  -> NINFER_SEED_SPIN_MS (400ms): the visit yields to a
-        //                    decode round after a bounded drain.
-        //   idle decode   -> 4000ms: a full 27-batch restore is ~2.3s of pure
-        //                    I/O, so one visit lands the WHOLE restore and the
-        //                    disk never idles at a visit boundary - measured
-        //                    mixed-warm restores ran at 4-6.5 GB/s with the
-        //                    whole-restore drain vs 837 MB/s when visit gaps
-        //                    split them. The boundary costs at most one spin
-        //                    budget of decode-round delay per visit, while
-        //                    every queued request's admission waits on this
-        //                    restore.
-        // Batches still respect the queue-full break and the short-batch
-        // top-up bound; the queue deadline is enforced inside every
-        // poll_seed_batch, so a wedged volume cannot outlive it.
-        const auto spin_budget = std::chrono::milliseconds(
-            decode_ready > 0 ? l3_seed_spin_ms()
-                             : std::max(l3_seed_spin_ms(), 4000U));
-        const auto visit_started = std::chrono::steady_clock::now();
-        const auto budget_left = [&]() {
-            // spin_budget == 0 (decode runnable) = the historical one-batch-per-visit
-            // pacing; a positive budget authorizes in-visit draining up to the cap.
-            return spin_budget.count() > 0 &&
-                   std::chrono::steady_clock::now() - visit_started < spin_budget;
-        };
-        for (;;) {
-            if (!progress.batch_open) {
-                fill_batch();
-                if (!close_batch()) {
-                    ++progress.topup_visits;
-                    if (progress.batch_pages == 0) { return false; }   // submissions refused: yield the visit, do NOT burn the budget spin-waiting (observed: a 156s single-core spin when the bridge refused every read)
-                    if (!budget_left()) { return false; }
-                    continue;   // queue headroom returned mid-visit: top up in place
-                }
-            }
-            copy_ready_prefix();
-            poll_seed_batch(progress, std::chrono::steady_clock::now());
-            auto result = progress.read ? progress.read->result.load(std::memory_order_acquire)
-                                        : DiskReadResult::Success;
-            if (result == DiskReadResult::Pending) {
-                if (progress.batch.empty() && !progress.read) { return false; }   // zombie: nothing anywhere
-                if (!budget_left()) { return false; }   // batch stays open; state recoverable
-                std::this_thread::yield();
-                continue;
-            }
-            if (result != DiskReadResult::Success) {
-                if (progress.reason == nullptr) { progress.reason = "kv-read"; }
-                progress.batch_pages = 0;
-                progress.copied_pages = 0;
-                return fail();
-            }
-            // The aggregate poll may have cleared the tickets; every read of a
-            // Success aggregate has landed, so any prefix not yet copied (last
-            // completions racing this poll) copies directly from the scratch now.
-            if (progress.copied_pages < progress.batch_pages) {
-                const std::uint32_t count = progress.batch_pages - progress.copied_pages;
-                pages->physical_pool().copy_from_host(
-                    host_kv_arena->view(*scratch).subview(progress.copied_pages, count),
-                    std::span<const DeviceKVPageHandle>(progress.batch_destinations.data() + progress.copied_pages,
-                                                        count),
-                    device.stream);
-                progress.copied_pages = progress.batch_pages;
-            }
-            // Drains copies still in flight and re-arms the scratch for reuse.
-            CUDA_CHECK(cudaStreamSynchronize(device.stream));
-            progress.pages_read += progress.batch_pages;
-            progress.page += progress.batch_pages;
-            progress.batch_pages = 0;
-            progress.copied_pages = 0;
-            progress.batch.clear();   // this batch's tickets must not join the next poll
-            progress.batch_open = false;
-            progress.read.reset();
-            if (progress.page >= total) { return false; }   // family done: switch phase next visit
-            if (!budget_left()) {
-                // Pre-submit the next batch's reads so the store never idles for a
-                // whole scheduling step between visits (historical tail behavior).
-                fill_batch(); close_batch();
-                return false;
-            }
-            // Budget remains: loop and keep draining within this visit.
-        }
-    }
-    if (progress.phase == 2) {
-        // State image LAST: the KV restore above bought the checkpoint's
-        // async state write its landing window (see the phase-order note).
-        if (!progress.state_scratch_lease) {
-            auto& state_lease = transaction.slot != 0 ? l3_state_scratch_lease_b
-                                              : l3_state_scratch_lease;
-            progress.state_scratch_lease = state_lease.try_acquire();
-            if (!progress.state_scratch_lease) { return false; }
-        }
-        if (!progress.read) {
-            read(identity(E), DiskKVKind::StateImage,
-                {host_state_images->writable_view(transaction.slot != 0
-                                                     ? *l3_state_scratch_b
-                                                     : *l3_state_scratch).data,
-                 state_images->host_layout().image_bytes});
-            return false;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        // 60s queue deadline: the state read may legitimately spend 35s
-        // inside the drain thread waiting out its own checkpoint's in-flight
-        // write (wait_promise_clear) - the 30s submission deadline would
-        // fold the ticket mid-wait and fail the whole restore.
-        const auto state_deadline = std::chrono::milliseconds(60000);
-        const auto result =
-            DiskKVBridge::poll(progress.read, now, state_deadline);
-        if (result == DiskReadResult::Pending) { return false; }
-        const bool queue_expired = now - progress.read->submitted_at > state_deadline;
-        progress.read.reset();
-        if (result != DiskReadResult::Success) {
-            disk_kv_logf('W', "l3-seed-yield",
-                         "state read not restorable | result=%d frontier=%u queue_expired=%d",
-                         static_cast<int>(result), E, static_cast<int>(queue_expired));
-            progress.reason = queue_expired ? "state-read-queue-deadline" : "state-read";
-            return fail();
-        }
-        const auto sid = identity(E);
-        NINFER_SEED_SNAPSHOT(sid.lo, sid.hi, sid.tag, sid.frontier,
-            host_state_images->view(transaction.slot != 0 ? *l3_state_scratch_b
-                                   : *l3_state_scratch).data,
-            state_images->host_layout().image_bytes);
-        progress.phase = 3;
-        return false;
-    }
-    if (progress.phase == 3) {
-        const bool complete = state_images->copy_from_host_chunk(
-            host_state_images->view(transaction.slot != 0 ? *l3_state_scratch_b
-                                   : *l3_state_scratch),
-            state_selectors(sequence).destination,
-            progress.state_cursor, 4U * 1024U * 1024U, device.stream);
-        CUDA_CHECK(cudaStreamSynchronize(device.stream));
-        if (complete) { ++progress.phase; }
-        return false;
-    }
-    NINFER_SEED_STAGE("before_finalize");
-    commit_sequence_kv(sequence, E, speculative_backend == SpeculativeBackend::Mtp
-                                      ? backend_frontier_at(speculative_backend,E) : 0U);
-    sequence.text_kv_valid = E;
+    bind_kv(0, text_kv_pages, text_kv_addresses,
+            second ? l3_kv_scratch_b : l3_kv_scratch, sequence.kv->text);
     if (speculative_backend == SpeculativeBackend::Mtp) {
-        sequence.mtp_kv_valid = backend_frontier_at(speculative_backend,E);
+        bind_kv(1, backend_kv_pages, backend_kv_addresses,
+                second ? l3_backend_scratch_b : l3_backend_scratch, *sequence.kv->backend);
     }
-    staged.base = staged.cursor = staged.advertised_base = E;
-    if (E == staged.prompt_tokens) { sequence.tail_hidden_valid = true; }
-    progress.done = progress.success = true;
-    progress.state_scratch_lease.reset();
-    const auto disk_stats_at_yield = disk_kv ? disk_kv->stats() : DiskKVBridgeStats{};
-    disk_kv_logf('I', "l3-seed-yield",
-            "lane=%u | frontier=%u state=ok elapsed_ms=%lld | pages=%u batches=%llu max_batch=%u disk_restores=%llu disk_misses=%llu",
-            sequence.lane,E,
-            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now()-progress.started).count()),
-            progress.pages_read, static_cast<unsigned long long>(progress.batches), progress.max_batch,
-            static_cast<unsigned long long>(disk_stats_at_yield.restores),
-            static_cast<unsigned long long>(disk_stats_at_yield.restore_misses));
-    // Restore complete: drain the transfer-stream tail once so every restored
-    // page is landed before any later device.stream work reads it. The CPU
-    // waits only for the last batch tail (~one batch of H2D).
-    if (device.transfer_stream != nullptr) {
-        CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream));
-    }
-    return true;
-    } catch (const std::exception& error) {
-        disk_kv_logf('E', "l3-seed-yield",
-                     "seed threw | what=%s | phase=%u page=%u batch_pages=%u copied=%zu tickets=%zu",
-                     error.what(), progress.phase, progress.page, progress.batch_pages,
-                     static_cast<std::size_t>(progress.copied_pages), progress.batch.size());
-        return fail();
-    } catch (...) {
-        disk_kv_logf('E', "l3-seed-yield", "seed threw | unknown CPU exception");
-        return fail();
-    }
+    const auto state_slot = second ? *l3_state_scratch_b : *l3_state_scratch;
+    const auto state_write = host_state_images->writable_view(state_slot);
+    const auto state_read = host_state_images->view(state_slot);
+    const auto destination = state_selectors(sequence).destination;
+    CudaCompletionEvent prepared(device);
+    prepared.record(device.stream);
+
+    // The scheduler owns the logical transaction, sequence, and page leases.
+    // The worker receives only stable transfer views and returns after every
+    // accepted disk read and every DMA has released those views.
+    transaction.seed_result = std::async(
+        std::launch::async,
+        [this, kv = std::move(kv), ids = &transaction.l3_read_pins,
+         state_write, state_read, destination, prepared = std::move(prepared),
+         stop = transaction.seed_stop.get_token(), lane = sequence.lane,
+         slot = transaction.slot]() mutable -> MaterializationTransaction::SeedResult {
+            const auto started = Clock::now();
+            const auto& state_id = (*ids)[2].front();
+            disk_kv_logf('I', "l3-seed-yield", "seed begin | lane=%u frontier=%u slot=%u",
+                         lane, state_id.frontier, slot);
+
+            constexpr std::uint32_t batch_size = kL3ScratchPages / 2;
+            struct Batch {
+                std::array<ReadTicket, batch_size> tickets;
+                std::uint32_t count = 0;
+            };
+            std::array<Batch, 2> batches;
+            ReadTicket state;
+            cudaStream_t stream = nullptr;
+            MaterializationTransaction::SeedResult result;
+            std::uint32_t copied_pages = 0;
+            std::uint32_t copied_batches = 0;
+            std::uint32_t max_batch = 0;
+            std::uint32_t disk_misses = 0;
+
+            const auto await = [&](const ReadTicket& ticket, std::chrono::milliseconds deadline) {
+                auto status = DiskKVBridge::poll(ticket);
+                bool timed_out = false;
+                while (status == DiskReadResult::Pending) {
+                    const auto now = Clock::now();
+                    if (!timed_out &&
+                        DiskKVBridge::poll(ticket, now, deadline) == DiskReadResult::QueueDeadline) {
+                        timed_out = true;
+                    }
+                    disk_kv->wait_for_read(ticket, std::chrono::milliseconds(5));
+                    status = DiskKVBridge::poll(ticket);
+                }
+                disk_misses += status != DiskReadResult::Success;
+                return timed_out ? DiskReadResult::QueueDeadline : status;
+            };
+            const auto submit = [&](const DiskKVIdentity& id, DiskKVKind kind,
+                                    std::span<std::byte> output) -> ReadTicket {
+                const auto until = Clock::now() + l3_queue_deadline();
+                while (!stop.stop_requested() && !disk_kv->volume_breaker_tripped()) {
+                    if (auto ticket = disk_kv->try_read_priority(id, kind, output)) { return ticket; }
+                    if (Clock::now() >= until) { break; }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                return {};
+            };
+            const auto fail = [&](DiskReadResult error, DiskKVKind kind, const DiskKVIdentity& id) {
+                if (result.error == DiskReadResult::Pending) {
+                    result.error = error;
+                    result.kind = kind;
+                    result.identity = id;
+                }
+            };
+
+            try {
+                device.bind_to_current_thread();
+                CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+                prepared.wait(stream);
+                NINFER_SEED_STAGE("progress");
+                if (!stop.stop_requested()) {
+                    NINFER_SEED_STAGE("read_submit");
+                    state = submit(state_id, DiskKVKind::StateImage,
+                                   {state_write.data, state_images->host_layout().image_bytes});
+                    NINFER_SEED_STAGE("read_accepted");
+                    if (!state) { fail(DiskReadResult::QueueDeadline, DiskKVKind::StateImage, state_id); }
+                }
+                for (std::size_t family = 0; family < kv.size(); ++family) {
+                    const auto kind = static_cast<DiskKVKind>(family);
+                    const auto& input = kv[family];
+                    const auto& keys = (*ids)[family];
+                    const auto queue = [&](std::uint32_t index, std::uint32_t page) {
+                        auto& batch = batches[index];
+                        batch.count = std::min<std::uint32_t>(
+                            batch_size, static_cast<std::uint32_t>(keys.size()) - page);
+                        for (std::uint32_t i = 0; i < batch.count; ++i) {
+                            if (stop.stop_requested()) { break; }
+                            auto view = input.scratch.subview(index * batch_size + i, 1);
+                            batch.tickets[i] = submit(keys[page + i], kind,
+                                                      {view.data(), view.layout().page_stride});
+                            if (!batch.tickets[i]) {
+                                fail(DiskReadResult::QueueDeadline, kind, keys[page + i]);
+                                break;
+                            }
+                        }
+                    };
+                    if (keys.empty() || stop.stop_requested() ||
+                        result.error != DiskReadResult::Pending) { continue; }
+                    queue(0, 0);
+                    queue(1, std::min<std::uint32_t>(batch_size, static_cast<std::uint32_t>(keys.size())));
+                    for (std::uint32_t page = 0, index = 0; page < keys.size();
+                         page += batch_size, index ^= 1U) {
+                        if (stop.stop_requested() || result.error != DiskReadResult::Pending) { break; }
+                        auto& batch = batches[index];
+                        for (std::uint32_t i = 0; i < batch.count; ++i) {
+                            const auto status = await(batch.tickets[i], l3_queue_deadline());
+                            batch.tickets[i].reset();
+                            if (status != DiskReadResult::Success) {
+                                fail(status, kind, keys[page + i]);
+                                break;
+                            }
+                        }
+                        if (stop.stop_requested() || result.error != DiskReadResult::Pending) { break; }
+                        input.pool->copy_from_host_to_reserved_pages(
+                            HostKVAllocationConstView(input.scratch.subview(index * batch_size, batch.count)),
+                            std::span(input.pages).subspan(page, batch.count), stream);
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        copied_pages += batch.count;
+                        ++copied_batches;
+                        max_batch = std::max(max_batch, batch.count);
+                        queue(index, std::min<std::uint32_t>(page + 2 * batch_size,
+                                                              static_cast<std::uint32_t>(keys.size())));
+                    }
+                }
+                if (state && !stop.stop_requested() && result.error == DiskReadResult::Pending) {
+                    const auto status = await(state, std::chrono::milliseconds(60000));
+                    state.reset();
+                    if (status == DiskReadResult::Success) {
+                        NINFER_SEED_SNAPSHOT(state_id.lo, state_id.hi, state_id.tag,
+                                             state_id.frontier, state_read.data,
+                                             state_images->host_layout().image_bytes);
+                        state_images->copy_from_host(state_read, destination, stream);
+                        result.restored = true;
+                    } else {
+                        fail(status, DiskKVKind::StateImage, state_id);
+                    }
+                }
+            } catch (const std::exception& error) {
+                disk_kv_logf('W', "l3-seed-yield", "worker failed | lane=%u what=%s", lane, error.what());
+                fail(DiskReadResult::IOFailure, DiskKVKind::StateImage, state_id);
+            } catch (...) {
+                fail(DiskReadResult::IOFailure, DiskKVKind::StateImage, state_id);
+            }
+
+            // A queue timeout is advisory. Only a terminal ticket releases
+            // the irrevocable CPU borrow. The CUDA stream also owns its views
+            // until its last copy completes.
+            for (const auto& batch : batches) {
+                for (const auto& ticket : batch.tickets) {
+                    if (ticket) { (void)await(ticket, l3_queue_deadline()); }
+                }
+            }
+            if (state) { (void)await(state, std::chrono::milliseconds(60000)); }
+            if (stream != nullptr) {
+                if (cudaStreamSynchronize(stream) != cudaSuccess || cudaStreamDestroy(stream) != cudaSuccess) {
+                    disk_kv_logf('E', "l3-seed-yield", "restore DMA drain failed | lane=%u", lane);
+                    std::_Exit(70);
+                }
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+            if (result.restored) {
+                disk_kv_logf('I', "l3-seed-yield",
+                             "lane=%u | frontier=%u state=ok elapsed_ms=%lld | pages=%u "
+                             "batches=%u max_batch=%u disk_misses=%u",
+                             lane, state_id.frontier, static_cast<long long>(elapsed.count()),
+                             copied_pages, copied_batches, max_batch, disk_misses);
+            } else if (!stop.stop_requested()) {
+                disk_kv_logf('W', "l3-seed-yield",
+                             "lane=%u | fail_frontier=%u kind=%u reason=%s elapsed_ms=%lld | "
+                             "pages=%u batches=%u max_batch=%u disk_misses=%u",
+                             lane, result.identity.frontier, static_cast<unsigned>(result.kind),
+                             read_result_reason(result.error), static_cast<long long>(elapsed.count()),
+                             copied_pages, copied_batches, max_batch, disk_misses);
+            }
+            return result;
+        });
 }
 
+bool ProgramImplCore::finish_disk_seed(SequenceState& sequence,
+                                       MaterializationTransaction& transaction) {
+    if (transaction.seed_result.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+        return false;
+    }
+    const auto result = transaction.seed_result.get();
+    release_materialization_l3_pins(transaction);
+    if (!result.restored) {
+        if (result.error == DiskReadResult::BadCRC || result.error == DiskReadResult::BadIdentity ||
+            result.error == DiskReadResult::BadHeader) {
+            disk_kv->heal_drop(result.identity, result.kind);
+        }
+        // A failed copy may have partially filled the destination state. The
+        // fresh prefill starts from a clean recurrent state on the compute stream.
+        ordered_reset(sequence);
+        transaction.staged_prefill->mtp_bridge = MtpBridgeMode::None;
+        return true;
+    }
+
+    NINFER_SEED_STAGE("before_finalize");
+    const auto frontier = *transaction.l3_restore_frontier;
+    const auto backend_frontier = backend_frontier_at(speculative_backend, frontier);
+    commit_sequence_kv(sequence, frontier, backend_frontier);
+    sequence.text_kv_valid = frontier;
+    sequence.mtp_kv_valid = backend_frontier;
+    auto& staged = *transaction.staged_prefill;
+    staged.base = staged.cursor = frontier;
+    sequence.tail_hidden_valid = frontier == staged.prompt_tokens;
+    return true;
+}
 
 
 qwen3_6::detail::PressureDecision
@@ -5124,7 +4966,7 @@ std::optional<AdmissionCandidate> ProgramImplCore::seal_materialization(
     std::span<const SharedPrefixHandle* const> shared_pressure_owners,
     std::span<const runtime::PlanningOwnerId> shared_pressure_owner_ids,
     std::span<const qwen3_6::detail::PressureDecision* const> shared_pressure_options) {
-    if (admission.impl_ == nullptr || has_context_transaction() || pending_transaction_) {
+    if (admission.impl_ == nullptr || !materialization_reservable()) {
         return std::nullopt;
     }
     AdmissionCandidate copy(std::make_unique<AdmissionCandidateImpl>(*admission.impl_));
@@ -5499,7 +5341,7 @@ runtime::PreflightStatus
 ProgramImplCore::revalidate_materialization(const AdmissionCandidate& plan,
                                             const PreparedPromptData& prompt) const {
     if (plan.impl_ == nullptr) { return runtime::PreflightStatus::InvariantFailure; }
-    if (has_context_transaction() || pending_transaction_ || has_unsettled_state_fork()) {
+    if (!materialization_reservable()) {
         return runtime::PreflightStatus::StalePolicyState;
     }
 
@@ -5732,8 +5574,7 @@ ProgramImplCore::reserve_materialization(AdmissionCandidate&& plan, PreparedProm
     if (preflight != runtime::PreflightStatus::Ready) {
         throw std::logic_error("materialization changed after successful preflight");
     }
-    if (!std::holds_alternative<std::monostate>(context_transaction_) || pending_transaction_ ||
-        (materialization_open_[0] && materialization_open_[1])) {
+    if (!pressure_planning_startable()) {
         throw std::logic_error("Program already owns a physical transaction");
     }
     // Claim the free slot up front: the transaction and its prepare tables
@@ -6027,11 +5868,9 @@ ProgramImplCore::reserve_materialization(AdmissionCandidate&& plan, PreparedProm
         transaction.identity.assign(prompt);
         transaction.prefix_digests.assign(prompt);
 
-        // L3 (disk) tier — the admission probe already selected the restorable
-        // frontier E (inspect_lane, before the scheduler grant) and recorded it
-        // in plan.summary.reusable_prompt_tokens. Mirror it into the transaction
-        // so materialization seeds [0,E) from disk; if it fails, the prefill
-        // replays [0,E) unreported and the admission contract still holds.
+        // Pin the exact disk inputs selected by admission. A concurrent
+        // eviction can invalidate the plan before reserve; in that case the
+        // transaction uses fresh prefill and publishes zero cache hits.
         std::uint32_t prefill_probe_anchor = 0;
         if (disk_kv != nullptr && disk_kv_restore &&
             (speculative_backend == SpeculativeBackend::None ||
@@ -6039,7 +5878,43 @@ ProgramImplCore::reserve_materialization(AdmissionCandidate&& plan, PreparedProm
             disk_kv->slot_count(DiskKVKind::StateImage) != 0) {
             if (request_plan.reuse == ReusePath::Root && request_plan.reuse_base != 0 &&
                 request_plan.reuse_base <= request_plan.summary.prompt_tokens) {
-                transaction.l3_restore_frontier = request_plan.reuse_base;
+                const auto frontier = request_plan.reuse_base;
+                const auto tag = capture_identity_tag(speculative_backend, proposal_head, kv_storage);
+                const auto pin = [&](DiskKVKind kind, std::uint32_t token) {
+                    const auto digest = transaction.prefix_digests.at(token);
+                    const DiskKVIdentity id{digest[0], digest[1], tag, token};
+                    if (!disk_kv->pin_read(id, kind)) { return false; }
+                    transaction.l3_read_pins[static_cast<std::size_t>(kind)].push_back(id);
+                    return true;
+                };
+                const auto pin_kv = [&](DiskKVKind kind, std::uint32_t end) {
+                    auto& pins = transaction.l3_read_pins[static_cast<std::size_t>(kind)];
+                    const auto pages = kv_pages_for_frontier(end);
+                    pins.reserve(pages);
+                    for (std::uint32_t page = 0; page < pages; ++page) {
+                        if (!pin(kind, std::min((page + 1) * std::uint32_t(kPagedKVPageSize), end))) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                transaction.l3_read_pins[2].reserve(1);
+                const bool second = transaction.slot != 0;
+                const bool need_backend = speculative_backend == SpeculativeBackend::Mtp;
+                const bool scratch_ready =
+                    (second ? l3_kv_scratch_b : l3_kv_scratch) &&
+                    (second ? l3_state_scratch_b : l3_state_scratch) &&
+                    (!need_backend || (second ? l3_backend_scratch_b : l3_backend_scratch));
+                if (scratch_ready &&
+                    pin(DiskKVKind::StateImage, frontier) &&
+                    pin_kv(DiskKVKind::MainKV, frontier) &&
+                    (!need_backend || pin_kv(DiskKVKind::BackendKV,
+                                              backend_frontier_at(speculative_backend, frontier)))) {
+                    transaction.l3_restore_frontier = frontier;
+                } else {
+                    release_materialization_l3_pins(transaction);
+                    request_plan.mtp_bridge = MtpBridgeMode::None;
+                }
             }
             disk_kv_logf('I', "l3-materialize",
                          "reserve | reuse=%d reuse_base=%u prompt=%u",
@@ -6068,6 +5943,25 @@ ProgramImplCore::reserve_materialization(AdmissionCandidate&& plan, PreparedProm
             const std::uint32_t hit_tokens =
                 static_cast<std::uint32_t>(hit_pages * static_cast<std::size_t>(kPagedKVPageSize));
             disk_kv->record_probe(prompt_tokens, hit_tokens);
+            // Hole forensics, rate-limited: the walk stopped at the first
+            // missing page, so everything above is unreachable this round no
+            // matter how deep the anchors are. The logged page names the hole
+            // the next seam write must heal (observed 2026-11-12: one hole in
+            // the shared-prefix chain capped 109 requests at the same depth).
+            if (hit_pages < probe_ids.size()) {
+                static std::atomic<std::uint64_t> last_hole_log_ms{0};
+                const std::uint64_t now_ms = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+                std::uint64_t prev = last_hole_log_ms.load(std::memory_order_relaxed);
+                if (prev + 10000 <= now_ms &&
+                    last_hole_log_ms.compare_exchange_strong(prev, now_ms)) {
+                    disk_kv_logf('I', "l3-probe",
+                                 "hole | walk stopped at page %zu/%zu (token %u) prompt=%u",
+                                 hit_pages, probe_ids.size(), hit_tokens, prompt_tokens);
+                }
+            }
             // Probe-depth anchor: the page walk may run past the authorized restore
             // base (pages persisted by earlier rounds) with no state anchor at or
             // below the matched depth, pinning the round to an older boundary. Flag
@@ -6075,6 +5969,11 @@ ProgramImplCore::reserve_materialization(AdmissionCandidate&& plan, PreparedProm
             // grows round over round. Restore needs a state at or below the page
             // chain end, so anchoring exactly at the matched (page-aligned) depth
             // makes the full matched prefix harvestable.
+            // Deliberately 16384: chains below ~16K tokens recompute in 1-2 s,
+            // which is cheaper than spending a 154 MiB state-image slot (226
+            // total) on them — small sessions are not worth anchoring
+            // (user directive 2026-11-17). Resumability is device-side only
+            // for this class; disk seeding starts at the 16K+ chains.
             if (hit_tokens >= 16384 && hit_tokens > request_plan.reuse_base &&
                 hit_tokens < prompt_tokens) {
                 prefill_probe_anchor = hit_tokens;
@@ -6094,10 +5993,8 @@ ProgramImplCore::reserve_materialization(AdmissionCandidate&& plan, PreparedProm
             .vision_plan        = std::move(request_plan.vision),
             .vision             = nullptr,
             .capture_groups     = std::move(request_plan.capture_groups),
-            // Root physically starts at zero (fresh device KV, full prompt
-            // recomputed or disk-seeded); only the L3 accounting advertises E.
-            // Non-Root paths keep reuse_base — their device KV really is valid
-            // up to it (trim below requires committed >= base).
+            // A root starts from zero. The boundary advances it to the disk
+            // frontier only after the transfer worker acknowledges success.
             .base               = request_plan.reuse == ReusePath::Root
                                       ? 0U : request_plan.reuse_base,
             .cursor             = request_plan.reuse == ReusePath::Root
@@ -6171,46 +6068,32 @@ ProgramImplCore::reserve_materialization(AdmissionCandidate&& plan, PreparedProm
     }
 }
 
+void ProgramImplCore::release_materialization_l3_pins(
+    MaterializationTransaction& transaction) noexcept {
+    if (!disk_kv) { return; }
+    for (std::size_t family = 0; family < transaction.l3_read_pins.size(); ++family) {
+        auto& pins = transaction.l3_read_pins[family];
+        for (const auto& id : pins) { disk_kv->unpin_read(id, static_cast<DiskKVKind>(family)); }
+        pins.clear();
+    }
+}
+
 void ProgramImplCore::release_materialization_staging(
     MaterializationTransaction& transaction) noexcept {
-    // Exceptional teardown is not the scheduler cancellation path. Keep the
-    // borrowed startup allocation alive until the worker's final access. The KV
-    // batch's aggregate ticket only advances when poll_seed_batch() runs, so poll
-    // it here too - otherwise this loop waits forever on a batch in flight. A
-    // batch can also be open with no aggregate ticket (read == nullptr), so the
-    // open-batch set must be empty before the loop may break: those are accepted
-    // bridge reads still borrowing scratch slots.
-    for (;;) {
-        poll_seed_batch(transaction.seed, std::chrono::steady_clock::now());
-        if ((!transaction.seed.read ||
-             DiskKVBridge::poll(transaction.seed.read, std::chrono::steady_clock::now(),
-                                l3_queue_deadline()) != DiskReadResult::Pending) &&
-            transaction.seed.batch.empty()) { break; }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (transaction.seed_result.valid()) {
+        transaction.seed_stop.request_stop();
+        transaction.seed_result.wait();
     }
+    release_materialization_l3_pins(transaction);
     if (transaction.seed_lifecycle.phase() != SeedLifecycle::Phase::Finalized) {
-        transaction.seed_lifecycle.abort(transaction.seed.read);
+        transaction.seed_lifecycle.abort({});
     }
-    transaction.seed.read.reset();
-    // Queue-side deadline expiry folds a not-yet-run read into a terminal result
-    // while its worker still borrows the shared KV scratch. Like the seed-failure
-    // path, block until every accepted job is truly idle so the next request's
-    // fill_batch cannot race a stale pread into its own device KV. The pipelined
-    // prefix copies issued by the seed loop also read the scratch on the device
-    // stream: drain them before the lease releases. A stream that will not
-    // synchronize breaks the scratch handover contract exactly like the seed
-    // failure drain - hard exit, restart recovers.
-    {
-        const cudaError_t drained = cudaStreamSynchronize(device.stream);
-        if (drained != cudaSuccess) {
-            disk_kv_logf('E', "l3-seed-yield", "staging drain failed: %s | restart required",
-                         cudaGetErrorString(drained));
-            fflush(stderr);
-            std::_Exit(70);
-        }
+    // Preparation can have outstanding compute-stream writes even when the
+    // restore worker has returned. Drain before releasing the page leases.
+    if (cudaStreamSynchronize(device.stream) != cudaSuccess) {
+        disk_kv_logf('E', "l3-seed-yield", "staging drain failed");
+        std::_Exit(70);
     }
-    if (disk_kv) { disk_kv->wait_idle(); }
-    transaction.seed.state_scratch_lease.reset();
     transaction.staged_prefill.reset();
     const std::uint32_t lane = transaction.destination.value;
     if (lane < max_concurrency && requests[lane].lifecycle == Lifecycle::Empty) {
@@ -6323,34 +6206,6 @@ void ProgramImplCore::prepare_consumed_source(MaterializationTransaction& transa
         }
     };
 
-    if (source.endpoint_valid && source.execution_frontier > details.reuse_base) {
-        const StateImageHandle endpoint = source.state.read;
-        source.endpoint_valid           = false;
-        source.state                    = {};
-        source.tail_hidden              = {};
-        source.tail_hidden_valid        = false;
-        release_if_unreferenced(endpoint);
-    }
-    for (std::size_t index = source.long_anchors.size(); index != 0; --index) {
-        LongAnchorCheckpoint& anchor = source.long_anchors[index - 1U];
-        if (anchor.frontier <= details.reuse_base) { continue; }
-        const StateImageHandle state = anchor.state;
-        state_store->release_checkpoint_reference(state);
-        source.long_anchors.erase(source.long_anchors.begin() +
-                                  static_cast<std::ptrdiff_t>(index - 1U));
-        release_if_unreferenced(state);
-    }
-    if (details.reuse == ReusePath::PrivateEndpoint &&
-        details.rewrite_disposition != RewriteCheckpointDisposition::RetainExisting &&
-        source.rewrite_state) {
-        const StateImageHandle rewrite = *source.rewrite_state;
-        state_store->release_checkpoint_reference(rewrite);
-        source.rewrite_state.reset();
-        source.rewrite_checkpoint        = {};
-        source.rewrite_checkpoint_hidden = {};
-        release_if_unreferenced(rewrite);
-    }
-
     struct TruncateTarget {
         KVAddressSpaceStore* addresses = nullptr;
         LogicalKVPageStore* pages      = nullptr;
@@ -6417,6 +6272,34 @@ void ProgramImplCore::prepare_consumed_source(MaterializationTransaction& transa
             throw std::logic_error("stale source Host KV tails cannot be released atomically");
         }
     }
+    if (source.endpoint_valid && source.execution_frontier > details.reuse_base) {
+        const StateImageHandle endpoint = source.state.read;
+        source.endpoint_valid           = false;
+        source.state                    = {};
+        source.tail_hidden              = {};
+        source.tail_hidden_valid        = false;
+        release_if_unreferenced(endpoint);
+    }
+    for (std::size_t index = source.long_anchors.size(); index != 0; --index) {
+        LongAnchorCheckpoint& anchor = source.long_anchors[index - 1U];
+        if (anchor.frontier <= details.reuse_base) { continue; }
+        const StateImageHandle state = anchor.state;
+        state_store->release_checkpoint_reference(state);
+        source.long_anchors.erase(source.long_anchors.begin() +
+                                  static_cast<std::ptrdiff_t>(index - 1U));
+        release_if_unreferenced(state);
+    }
+    if (details.reuse == ReusePath::PrivateEndpoint &&
+        details.rewrite_disposition != RewriteCheckpointDisposition::RetainExisting &&
+        source.rewrite_state) {
+        const StateImageHandle rewrite = *source.rewrite_state;
+        state_store->release_checkpoint_reference(rewrite);
+        source.rewrite_state.reset();
+        source.rewrite_checkpoint        = {};
+        source.rewrite_checkpoint_hidden = {};
+        release_if_unreferenced(rewrite);
+    }
+
     for (TruncateTarget& target : std::span(targets.data(), target_count)) {
         if (target.prefix_fork) {
             target.addresses->truncate_inactive_prefix(target.address, target.frontier);
@@ -7564,12 +7447,25 @@ void ProgramImplCore::background_host_kv_tick() noexcept {
     // storm), no index dirtying; post-restart LRU order is stale until the
     // first sweep completes, which is harmless. Caveat: if catalogued chains
     // exceed the store's slot count, sweep order becomes the sacrifice order.
-    if (disk_kv != nullptr &&
-        !has_context_transaction() && !pending_transaction_ && !has_unsettled_state_fork()) {
+    //
+    // Runs on EVERY boundary, including while transactions or pending requests
+    // are open: this is the same engine thread (no data race) touching only
+    // in-memory LRU ranks (no page borrows), and the sweep is the ONLY thing
+    // keeping live chains ranked fresh. The old three-way gate starved it
+    // under load — with pending requests nearly always present on a busy
+    // server, whole minutes could pass without a pass; LRU then ranked chain
+    // middles (written once, never touched since) oldest and the free-pool
+    // refill silently ate them, one interior hole capping the whole chain
+    // (observed 2026-11-14: every walk stopped at page 512, adoption frozen
+    // at the shared head, hit ratio decaying as prompts grew). Only the
+    // host_prewrite section below needs the transaction gate — it borrows
+    // device pages.
+    if (disk_kv != nullptr) {
         try {
             const auto now = Clock::now();
             if (now >= l3_touch_next_) {
                 const auto deadline = now + std::chrono::milliseconds(2);
+                const std::uint64_t passes_at_gate = l3_touch_passes_;
                 const std::uint32_t tag = static_cast<std::uint32_t>(speculative_backend) |
                     (static_cast<std::uint32_t>(proposal_head) << 8U) |
                     (static_cast<std::uint32_t>(kv_storage) << 16U);
@@ -7590,9 +7486,10 @@ void ProgramImplCore::background_host_kv_tick() noexcept {
                             const std::uint32_t f = p * kPagedKVPageSize + required;
                             if (f >= seq.prefix_digests.size()) { stop = p; break; }
                             const auto digest = seq.prefix_digests.at(f);
-                            disk_kv->touch_lru(
-                                DiskKVIdentity{.lo=digest[0], .hi=digest[1], .tag=tag, .frontier=f},
-                                DiskKVKind::MainKV);
+                            l3_touch_work_ = l3_touch_work_ ||
+                                disk_kv->touch_lru(
+                                    DiskKVIdentity{.lo=digest[0], .hi=digest[1], .tag=tag, .frontier=f},
+                                    DiskKVKind::MainKV);
                             if (seq.kv->backend && backend_kv_addresses && backend_kv_pages &&
                                 speculative_backend == SpeculativeBackend::Mtp) {
                                 const std::uint32_t bf =
@@ -7604,9 +7501,10 @@ void ProgramImplCore::background_host_kv_tick() noexcept {
                                     const std::uint32_t bfz = p * kPagedKVPageSize + brequired;
                                     if (bfz < seq.prefix_digests.size()) {
                                         const auto bdigest = seq.prefix_digests.at(bfz);
-                                        disk_kv->touch_lru(
-                                            DiskKVIdentity{.lo=bdigest[0], .hi=bdigest[1], .tag=tag, .frontier=bfz},
-                                            DiskKVKind::BackendKV);
+                                        l3_touch_work_ = l3_touch_work_ ||
+                                            disk_kv->touch_lru(
+                                                DiskKVIdentity{.lo=bdigest[0], .hi=bdigest[1], .tag=tag, .frontier=bfz},
+                                                DiskKVKind::BackendKV);
                                     }
                                 }
                             }
@@ -7617,23 +7515,26 @@ void ProgramImplCore::background_host_kv_tick() noexcept {
                             // image at the frontier — keep them hot with the chain.
                             if (seq.endpoint_valid) {
                                 const auto d = seq.prefix_digests.at(seq.execution_frontier);
-                                disk_kv->touch_lru(
-                                    DiskKVIdentity{.lo=d[0], .hi=d[1], .tag=tag, .frontier=seq.execution_frontier},
-                                    DiskKVKind::StateImage);
+                                l3_touch_work_ = l3_touch_work_ ||
+                                    disk_kv->touch_lru(
+                                        DiskKVIdentity{.lo=d[0], .hi=d[1], .tag=tag, .frontier=seq.execution_frontier},
+                                        DiskKVKind::StateImage);
                             }
                             if (seq.rewrite_checkpoint.valid && seq.rewrite_state &&
                                 seq.rewrite_checkpoint.frontier < seq.prefix_digests.size()) {
                                 const auto d = seq.prefix_digests.at(seq.rewrite_checkpoint.frontier);
-                                disk_kv->touch_lru(
-                                    DiskKVIdentity{.lo=d[0], .hi=d[1], .tag=tag, .frontier=seq.rewrite_checkpoint.frontier},
-                                    DiskKVKind::StateImage);
+                                l3_touch_work_ = l3_touch_work_ ||
+                                    disk_kv->touch_lru(
+                                        DiskKVIdentity{.lo=d[0], .hi=d[1], .tag=tag, .frontier=seq.rewrite_checkpoint.frontier},
+                                        DiskKVKind::StateImage);
                             }
                             for (const auto& anchor : seq.long_anchors) {
                                 if (anchor.frontier != 0 && anchor.frontier < seq.prefix_digests.size()) {
                                     const auto d = seq.prefix_digests.at(anchor.frontier);
-                                    disk_kv->touch_lru(
-                                        DiskKVIdentity{.lo=d[0], .hi=d[1], .tag=tag, .frontier=anchor.frontier},
-                                        DiskKVKind::StateImage);
+                                    l3_touch_work_ = l3_touch_work_ ||
+                                        disk_kv->touch_lru(
+                                            DiskKVIdentity{.lo=d[0], .hi=d[1], .tag=tag, .frontier=anchor.frontier},
+                                            DiskKVKind::StateImage);
                                 }
                             }
                             l3_touch_page_ = 0;
@@ -7645,9 +7546,53 @@ void ProgramImplCore::background_host_kv_tick() noexcept {
                     }
                     if (l3_touch_slot_ >= continuation_capacity) {
                         l3_touch_slot_ = 0;
-                        l3_touch_next_ = Clock::now() + std::chrono::seconds(30);
+                        l3_touch_next_ = Clock::now() + std::chrono::seconds(10);
+                        ++l3_touch_passes_;
+                        // Pool accounting every ~60 s: a saturated family that
+                        // cannot evict is always explained by pinned/protected
+                        // covering the live set. Names which one grows (a pin
+                        // leak shows up as a monotonic pinned climb).
+                        {
+                            static std::uint64_t last_pool_log_ms = 0;
+                            static const std::uint64_t kPoolLogEveryMs = 60000;
+                            const std::uint64_t now_ms = static_cast<std::uint64_t>(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    Clock::now().time_since_epoch()).count());
+                            if (now_ms - last_pool_log_ms >= kPoolLogEveryMs) {
+                                last_pool_log_ms = now_ms;
+                                for (const auto kind : {DiskKVKind::MainKV,
+                                                        DiskKVKind::BackendKV,
+                                                        DiskKVKind::StateImage}) {
+                                    const auto c = disk_kv->debug_counts(kind);
+                                    if (c.max_slots == 0) { continue; }
+                                    disk_kv_logf('I', "l3-pool",
+                                                 "kind=%u slots=%u live=%zu free=%zu pinned=%zu "
+                                                 "protected=%zu lru=%zu",
+                                                 static_cast<unsigned>(kind), c.max_slots,
+                                                 c.live, c.free_slots, c.pinned,
+                                                 c.protected_n, c.lru);
+                                }
+                            }
+                        }
                     }
                 }
+                // Pass-complete heartbeat: proves the sweep runs under load (the
+                // starvation that ate chain middles was invisible — nothing
+                // logged its absence). Logged ONCE per 10 s gate window, AFTER
+                // the burst: a touch_lru pass completes in microseconds (pure
+                // in-memory LRU), so the old per-completion log emitted dozens
+                // of lines per 2 ms burst at one timestamp — ~15-25K junk
+                // lines/day burying every real signal (observed 2026-11-23:
+                // passes #459-#712 all at one timestamp within a minute of
+                // boot). Workless windows (nothing catalogued) stay silent —
+                // they prove nothing about LRU freshness.
+                if (l3_touch_passes_ != passes_at_gate && l3_touch_work_) {
+                    disk_kv_logf('I', "l3-touch",
+                                 "pass #%llu complete | slots=%u",
+                                 static_cast<unsigned long long>(l3_touch_passes_),
+                                 continuation_capacity);
+                }
+                l3_touch_work_ = false;
             }
         } catch (...) {}
     }
@@ -7857,7 +7802,6 @@ ProgramImplCore::release_materialization_victim(MaterializationTransaction& tran
 
 MaterializationResult
 ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagView cancellation,
-                                                      std::uint32_t decode_ready,
                                                       MaterializationTransaction& transaction,
                                                       std::uint32_t slot) {
     MaterializationResult out;
@@ -7880,9 +7824,7 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
             throw std::logic_error("private acknowledgement backing was not reserved");
         }
         using Result = std::remove_cvref_t<decltype(result)>;
-        if constexpr (std::is_same_v<Result, MaterializationSourceResult>) {
-            result.mode = runtime::PrivateSourceMode::Retain;
-        } else {
+        if constexpr (!std::is_same_v<Result, MaterializationSourceResult>) {
             result.disposition = runtime::VictimDisposition::Retained;
         }
         populate_continuation_summary(state, *result.final_summary);
@@ -7909,69 +7851,46 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
         }
         out.victims = std::move(transaction.pressure_results);
     };
-    // Tolerant mode (abort/RetryableFailure close-out): a pressure-shifted source
-    // entry may no longer match its claim. Skipping the fill is safe there — the
-    // manager's rollback/restore path (restore_unreported_materialization) recovers
-    // the claimed entry unconditionally, and a RetryableFailure without a source
-    // acknowledgement is a documented legal shape. Strict mode (publish) keeps the
-    // invariant throws.
-    const auto complete_source_acknowledgement = [&](bool published, bool tolerant = false) {
+    const auto complete_source_acknowledgement = [&](bool published) {
         if (!transaction.has_source) { return; }
+        using Disposition = runtime::MaterializationSourceDisposition;
         if (published && transaction.source_mode == runtime::PrivateSourceMode::ConsumeToActive) {
             out.source.emplace(MaterializationSourceResult{
-                .mode = runtime::PrivateSourceMode::ConsumeToActive,
+                .disposition = Disposition::Consumed,
             });
             return;
         }
-        if (transaction.source_index >= continuation_capacity ||
-            continuation_slots[transaction.source_index].role != ContinuationSlotRole::Catalogued ||
-            continuation_slots[transaction.source_index].generation !=
-                transaction.source_generation) {
-            if (tolerant) {
-                disk_kv_logf('W', "l3-materialize",
-                             "source acknowledgement skipped | retained source unavailable "
-                             "| tolerant abort close-out");
-                return;
-            }
+        if (transaction.source_index >= continuation_capacity) {
+            throw std::logic_error("materialization source slot is unavailable");
+        }
+        const ContinuationSlot& source_slot = continuation_slots[transaction.source_index];
+        if (!published && transaction.source_mode == runtime::PrivateSourceMode::ConsumeToActive &&
+            source_slot.generation != transaction.source_generation) {
+            // The failed activation tore down the consumed lane and retired
+            // its generation. A rollback cannot republish that capability.
+            out.source.emplace(MaterializationSourceResult{
+                .disposition = Disposition::Released,
+            });
+            return;
+        }
+        if (source_slot.role != ContinuationSlotRole::Catalogued ||
+            source_slot.generation != transaction.source_generation || !transaction.source_result) {
             throw std::logic_error("retained materialization source is unavailable");
         }
-        SequenceState& source = continuation_states[transaction.source_index];
-        if (!transaction.source_result) {
-            if (tolerant) {
-                disk_kv_logf('W', "l3-materialize",
-                             "source acknowledgement skipped | backing not reserved");
-                return;
-            }
-            throw std::logic_error("materialization source backing was not reserved");
-        }
-        retain_private_result(*transaction.source_result, source);
+        retain_private_result(*transaction.source_result,
+                              continuation_states[transaction.source_index]);
         out.source.emplace(std::move(*transaction.source_result));
     };
-    const auto complete_shared_source_acknowledgement = [&](bool published,
-                                                            bool tolerant = false) {
+    const auto complete_shared_source_acknowledgement = [&](bool published) {
         if (!transaction.has_shared_source) { return; }
         if (transaction.shared_source_index >= shared_prefix_capacity ||
             shared_prefix_slots[transaction.shared_source_index].role !=
                 SharedPrefixSlotRole::Catalogued ||
             shared_prefix_slots[transaction.shared_source_index].generation !=
-                transaction.shared_source_generation) {
-            if (tolerant) {
-                disk_kv_logf('W', "l3-materialize",
-                             "shared source acknowledgement skipped | retained source "
-                             "unavailable | tolerant abort close-out");
-                return;
-            }
+                transaction.shared_source_generation || !transaction.shared_source_result) {
             throw std::logic_error("retained materialization shared source is unavailable");
         }
         const SharedPrefixState& source = shared_prefix_states[transaction.shared_source_index];
-        if (!transaction.shared_source_result) {
-            if (tolerant) {
-                disk_kv_logf('W', "l3-materialize",
-                             "shared source acknowledgement skipped | backing not reserved");
-                return;
-            }
-            throw std::logic_error("materialization shared-source backing was not reserved");
-        }
         transaction.shared_source_result->final_summary = shared_prefix_summary(source);
         out.shared_source.emplace(std::move(*transaction.shared_source_result));
         if (published && out.shared_source->final_summary->active_references == 0) {
@@ -8003,13 +7922,8 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
         out.status                = runtime::ContextTransactionStatus::Aborted;
         out.transfer_observations = std::move(transaction.transfer_observations);
         out.operations            = transaction.operations;
-        // Tolerant close-out: the abort itself runs from pressure-shifted contexts
-        // (activation contention, volume wedges) where the retained-source checks
-        // can legitimately fail; the manager's unconditional restore covers the
-        // claimed entries, and skipping the fill is a documented RetryableFailure
-        // shape. A throw here would escape the degrade path into fail_all.
-        complete_source_acknowledgement(false, /*tolerant=*/true);
-        complete_shared_source_acknowledgement(false, /*tolerant=*/true);
+        complete_source_acknowledgement(false);
+        complete_shared_source_acknowledgement(false);
         complete_victim_acknowledgement();
         complete_shared_victim_acknowledgement();
     };
@@ -8027,15 +7941,12 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
     };
 
     if (cancellation.requested()) { transaction.cancel_pending = true; }
-    // Cancellation cannot revoke a worker's borrowed scratch. Poll before ANY
-    // abort path (including shutdown/error cleanup) can return the reservation.
-    // poll_seed_batch must run first: the KV batch's aggregate ticket is only
-    // advanced there, so a bare poll of it would never observe completion.
-    if (transaction.cancel_pending) { poll_seed_batch(transaction.seed, std::chrono::steady_clock::now()); }
-    if (transaction.cancel_pending &&
-        !transaction.seed_lifecycle.cancel_and_drained(transaction.seed.read)) {
-        out.status = runtime::ContextTransactionStatus::InProgress;
-        return out;
+    if (transaction.cancel_pending && transaction.seed_result.valid()) {
+        transaction.seed_stop.request_stop();
+        if (transaction.seed_result.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            out.status = runtime::ContextTransactionStatus::InProgress;
+            return out;
+        }
     }
 
     if (pressure_transition.phase == PressureTransitionPhase::HostReleases) {
@@ -8049,6 +7960,23 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
             }
             abort_transaction();
             return out;
+        }
+        // A retired spill may still borrow a claimed owner's Host replica
+        // or wait for a D2H copy to finish. Disk writes that own their staging
+        // bytes can continue alongside this transaction.
+        for (const auto& work : retired_proactive_) {
+            if (!work->spill.borrows_owner()) { continue; }
+            bool claimed = transaction.has_source && transaction.source_index == work->index &&
+                           transaction.source_generation == work->generation;
+            for (std::size_t victim = 0; !claimed && victim < transaction.victim_count; ++victim) {
+                claimed = !transaction.victim_released[victim] &&
+                          transaction.victim_indices[victim] == work->index &&
+                          transaction.victim_generations[victim] == work->generation;
+            }
+            if (claimed) {
+                out.status = runtime::ContextTransactionStatus::InProgress;
+                return out;
+            }
         }
         for (auto& position = transaction.shared_host_release_cursor;
              position < transaction.shared_victim_count; ++position) {
@@ -8429,19 +8357,7 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
                 disk_kv_logf('W', "l3-materialize",
                         "source truncation deferred (%s) -> retryable",
                         error.what());
-                // The manager answers this outcome by rolling its record back
-                // and calling finalize_context_transaction() — which clears the
-                // program side ONLY when transaction.terminal is set. Returning
-                // without it kept the program transaction open after the
-                // manager had dropped its own, and the next worker boundary
-                // failed every request ("Engine and Program disagree on
-                // context-transaction ownership"; observed once in production).
-                // Same close-out as abort_transaction, keeping the retryable
-                // status: staging is unprepared here, so there is nothing to
-                // acknowledge — the manager's retryable rollback expects zero
-                // acknowledgements by contract.
-                release_materialization_staging(transaction);
-                transaction.terminal = true;
+                abort_transaction();
                 out.status = runtime::ContextTransactionStatus::RetryableFailure;
                 return out;
             }
@@ -8501,8 +8417,6 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
         auto& sequence = continuation_states[*transaction.root_continuation_index];
         sequence.lane = transaction.destination.value;
         if (!transaction.seed_lifecycle.is_prepared()) {
-            try { NINFER_SEED_STAGE("prepare"); }
-            catch (...) { transaction.seed.failing = true; }
             try {
                 prepare_sequence(sequence.lane, sequence, transaction);
             } catch (const std::logic_error& error) {
@@ -8513,10 +8427,20 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
                 out.status = runtime::ContextTransactionStatus::RetryableFailure;
                 return out;
             }
+            try {
+                NINFER_SEED_STAGE("prepare");
+                start_disk_seed(sequence, transaction);
+            } catch (const std::exception& error) {
+                disk_kv_logf('W', "l3-seed-yield", "restore launch failed | lane=%u what=%s",
+                             sequence.lane, error.what());
+                release_materialization_l3_pins(transaction);
+                transaction.l3_restore_frontier.reset();
+                transaction.staged_prefill->mtp_bridge = MtpBridgeMode::None;
+            }
             out.status = runtime::ContextTransactionStatus::InProgress;
             return out;
         }
-        if (!progress_disk_seed(sequence, transaction, decode_ready)) {
+        if (!finish_disk_seed(sequence, transaction)) {
             out.status = runtime::ContextTransactionStatus::InProgress;
             return out;
         }
@@ -8548,6 +8472,7 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
         throw;
     }
     transaction.terminal      = true;
+    transaction.published     = true;
     out.status                = runtime::ContextTransactionStatus::Published;
     out.transfer_observations = std::move(transaction.transfer_observations);
     out.operations            = transaction.operations;
@@ -8559,8 +8484,7 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
 }
 
 ContextTransactionProgress<Variant>
-ProgramImplCore::progress_context_transaction(runtime::CancellationFlagView cancellation,
-                                              std::uint32_t decode_ready) {
+ProgramImplCore::progress_context_transaction(runtime::CancellationFlagView cancellation) {
     const auto terminal_or_pending =
         []<class Result>(Result&& result) -> ContextTransactionProgress<Variant> {
         if (result.status == runtime::ContextTransactionStatus::InProgress) {
@@ -8573,36 +8497,12 @@ ProgramImplCore::progress_context_transaction(runtime::CancellationFlagView canc
         }
         return ContextTransactionProgress<Variant>(std::forward<Result>(result));
     };
-    // Materialization slots: advance one open slot per call (round-robin).
-    // A terminal result frees its slot here - Published and Aborted end the
-    // transaction; RetryableFailure keeps it open for the manager's retry.
     if (std::holds_alternative<std::monostate>(context_transaction_) &&
         (materialization_open_[0] || materialization_open_[1])) {
-        // Advance EVERY open slot this boundary (they are independent work):
-        // a round-robin single-step here halved each seed's effective pace
-        // with two slots open and its wall-clock submit deadline then fired
-        // spuriously (observed: seed-submit-deadline at 31s, volume breaker,
-        // cascading cache 0% full recomputes). The first terminal result is
-        // returned; the other slot continues next boundary.
-        std::optional<ContextTransactionProgress<Variant>> pending_progress;
-        for (std::uint32_t attempt = 0; attempt < 2; ++attempt) {
-            const std::uint32_t slot = materialization_cursor_;
-            materialization_cursor_ = (materialization_cursor_ + 1U) % 2U;
-            if (!materialization_open_[slot]) { continue; }
-            auto result = progress_materialization_transaction(
-                cancellation, decode_ready, *materializations_[slot], slot);
-            if (result.status == runtime::ContextTransactionStatus::InProgress) {
-                if (!pending_progress.has_value()) {
-                    pending_progress.emplace(
-                        runtime::ContextTransactionInProgress{});
-                }
-                continue;
-            }
-            return terminal_or_pending(std::move(result));
-        }
-        if (pending_progress.has_value()) {
-            return std::move(*pending_progress);
-        }
+        const std::uint32_t slot = next_materialization_slot();
+        materialization_cursor_ = slot ^ 1U;
+        return terminal_or_pending(progress_materialization_transaction(
+            cancellation, *materializations_[slot], slot));
     }
     return std::visit(
         [&](auto& transaction) -> ContextTransactionProgress<Variant> {
@@ -8634,6 +8534,9 @@ void ProgramImplCore::finalize_context_transaction() noexcept {
     // to stay true (do not free early in the progress wrapper).
     for (std::uint32_t slot = 0; slot < materializations_.size(); ++slot) {
         if (materialization_open_[slot] && materializations_[slot]->terminal) {
+            // Terminal paths have already drained their transfers and
+            // released their staging. Adopt only drops the transaction record.
+            release_materialization_l3_pins(*materializations_[slot]);
             materialization_open_[slot] = false;
             materializations_[slot].reset();
         }
@@ -8645,22 +8548,44 @@ bool ProgramImplCore::has_context_transaction() const noexcept {
            materialization_open_[0] || materialization_open_[1];
 }
 
-bool ProgramImplCore::materialization_slot_free() const noexcept {
-    return !materialization_open_[0] || !materialization_open_[1];
+bool ProgramImplCore::pressure_planning_startable() const noexcept {
+    return !pressure_planning_active_ && materialization_reservable();
+}
+
+bool ProgramImplCore::materialization_reservable() const noexcept {
+    if (!std::holds_alternative<std::monostate>(context_transaction_) || pending_transaction_ ||
+        has_unsettled_state_fork() || (materialization_open_[0] && materialization_open_[1])) {
+        return false;
+    }
+    // Only a prepared disk seed can overlap another admission. It holds all
+    // physical leases already and makes no live resource-topology changes.
+    return std::all_of(materializations_.begin(), materializations_.end(), [](const auto& slot) {
+        return !slot || (slot->seed_result.valid() && !slot->cancel_pending);
+    });
 }
 
 std::uint32_t ProgramImplCore::free_materialization_slot() const noexcept {
     return materialization_open_[0] ? 1U : 0U;
 }
 
-std::uint32_t ProgramImplCore::next_materialization_destination() const noexcept {
-    const std::uint32_t slot = materialization_cursor_;
-    if (!materialization_open_[slot]) {
-        return materialization_open_[materialization_cursor_ ^ 1U]
-                   ? materializations_[materialization_cursor_ ^ 1U]->destination.value
-                   : std::numeric_limits<std::uint32_t>::max();
+std::uint32_t ProgramImplCore::next_materialization_slot() const noexcept {
+    // Finish preparing the boundary-owned transaction before publishing a
+    // different slot. In particular, the pressure and transfer events are
+    // shared. Once both slots are copying, poll their terminal state in rotation.
+    for (std::uint32_t slot = 0; slot < materializations_.size(); ++slot) {
+        if (materialization_open_[slot] && !materializations_[slot]->seed_result.valid()) {
+            return slot;
+        }
     }
-    return materializations_[slot]->destination.value;
+    return materialization_open_[materialization_cursor_] ? materialization_cursor_
+                                                          : materialization_cursor_ ^ 1U;
+}
+
+std::uint32_t ProgramImplCore::next_materialization_destination() const noexcept {
+    if (!materialization_open_[0] && !materialization_open_[1]) {
+        return std::numeric_limits<std::uint32_t>::max();
+    }
+    return materializations_[next_materialization_slot()]->destination.value;
 }
 
 bool ProgramImplCore::host_kv_checkpoint_allowed() const noexcept {
@@ -8881,14 +8806,15 @@ void ProgramImplCore::release_continuation_slot_strict(std::uint32_t index, bool
     retire_continuation_slot(index);
 }
 
-void ProgramImplCore::release_continuation_slot_best_effort(std::uint32_t index) noexcept {
+void ProgramImplCore::release_continuation_slot_best_effort(
+    std::uint32_t index, OwnerReleaseCause cause) noexcept {
     if (index >= continuation_capacity ||
         continuation_slots[index].role == ContinuationSlotRole::Free) {
         return;
     }
     SequenceState& sequence = continuation_states[index];
     release_active_shared_references(sequence);
-    release_sequence_kv(sequence);
+    release_sequence_kv(sequence, cause);
     release_sequence_state(sequence);
     retire_continuation_slot(index);
 }
@@ -9098,6 +9024,9 @@ detail::PhysicalResources ProgramImplCore::physical_occupancy() const noexcept {
     detail::PhysicalResources out;
     for (const RequestControl& request : requests) {
         if (request.lifecycle != Lifecycle::Empty) { ++out.device.active_lanes; }
+    }
+    for (const auto& transaction : materializations_) {
+        if (transaction && transaction->seed_result.valid()) { ++out.device.active_lanes; }
     }
     if (state_store) {
         out.device.state_slots = state_store->device_occupied();
@@ -9489,7 +9418,13 @@ StartResult ProgramImplCore::start_request(MaterializationTransaction& transacti
         invalidate_lane(lane);
         const SequenceHandle handle =
             ContractAccess::make_sequence(this, runtime::LaneId{lane}, lane_epochs[lane]);
-        return StartResult{.sequence = handle};
+        const auto& prefill = *requests[lane].prefill;
+        return StartResult{
+            .begin = {.prompt_tokens = prefill.prompt_tokens,
+                      .reused_prompt_tokens = prefill.base,
+                      .prefix_reuse_path = prefill.reuse},
+            .sequence = handle,
+        };
     } catch (...) {
         if (destination && *destination < max_concurrency) {
             const std::uint32_t lane = *destination;
@@ -11753,13 +11688,14 @@ void ProgramImplCore::fail_all_cleanup() noexcept {
     context_transaction_.emplace<std::monostate>();
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         if (active_continuations[lane] < continuation_capacity) {
-            clear_lane_best_effort(active_sequence(lane), requests[lane]);
+            clear_lane_best_effort(active_sequence(lane), requests[lane],
+                                   OwnerReleaseCause::EngineFailure);
         }
         invalidate_lane(lane);
     }
     for (std::uint32_t index = 0; index < continuation_capacity; ++index) {
         if (continuation_slots[index].role != ContinuationSlotRole::Free) {
-            release_continuation_slot_best_effort(index);
+            release_continuation_slot_best_effort(index, OwnerReleaseCause::EngineFailure);
         }
     }
     for (std::uint32_t index = 0; index < shared_prefix_capacity; ++index) {
@@ -11807,7 +11743,7 @@ bool ProgramImplCore::isolated_request_feasible(const RequestBasePlan& base) con
 
 bool ProgramImplCore::persistent_backfill_safe(
     const RequestBasePlan& blocked_head, const AdmissionCandidate& candidate,
-    std::span<const SequenceHandle> persistent_borrowers) const {
+    std::span<const runtime::LaneId> persistent_borrowers) const {
     if (blocked_head.impl_ == nullptr || candidate.impl_ == nullptr ||
         persistent_borrowers.size() >= max_concurrency) {
         return false;
@@ -11815,17 +11751,30 @@ bool ProgramImplCore::persistent_backfill_safe(
 
     detail::PhysicalResources borrowers;
     std::uint32_t observed_lanes = 0;
-    for (const SequenceHandle sequence : persistent_borrowers) {
-        if (!valid_sequence(sequence)) {
-            throw std::logic_error("persistent backfill proof contains a stale sequence");
+    for (const runtime::LaneId lane : persistent_borrowers) {
+        if (lane.value >= max_concurrency) {
+            throw std::logic_error("persistent backfill proof contains an invalid lane");
         }
-        const std::uint32_t lane = ContractAccess::lane(sequence).value;
-        const std::uint32_t bit  = 1U << lane;
-        if ((observed_lanes & bit) != 0) {
-            throw std::logic_error("persistent backfill proof contains a duplicate sequence");
+        const std::uint32_t bit = 1U << lane.value;
+        if ((observed_lanes & bit) != 0 || lane.value == candidate.impl_->destination.value) {
+            throw std::logic_error("persistent backfill proof contains a duplicate lane");
         }
         observed_lanes |= bit;
-        borrowers = checked_resource_sum(borrowers, requests[lane].active_resources);
+        if (requests[lane.value].lifecycle != Lifecycle::Empty) {
+            borrowers = checked_resource_sum(borrowers, requests[lane.value].active_resources);
+            continue;
+        }
+
+        // A committed materialization already occupies this lane and keeps
+        // its full active entitlement when it publishes.
+        const auto staged = std::find_if(materializations_.begin(), materializations_.end(),
+                                         [lane](const auto& transaction) {
+            return transaction && transaction->destination.value == lane.value;
+        });
+        if (staged == materializations_.end() || !(*staged)->plan || !(*staged)->plan->impl_) {
+            throw std::logic_error("persistent backfill proof contains an unreserved lane");
+        }
+        borrowers = checked_resource_sum(borrowers, (*staged)->plan->impl_->demand.active_entitlement);
     }
     borrowers = checked_resource_sum(borrowers, candidate.impl_->demand.active_entitlement);
 
@@ -12778,8 +12727,8 @@ void ProgramImplCore::clear_execution_failure_lanes(std::span<const std::uint32_
     }
 }
 
-void ProgramImplCore::clear_lane_best_effort(SequenceState& sequence,
-                                             RequestControl& request) noexcept {
+void ProgramImplCore::clear_lane_best_effort(SequenceState& sequence, RequestControl& request,
+                                              OwnerReleaseCause cause) noexcept {
     request.prefill.reset();
     request.lifecycle            = Lifecycle::Empty;
     request.pending              = {};
@@ -12789,7 +12738,7 @@ void ProgramImplCore::clear_lane_best_effort(SequenceState& sequence,
     const auto* begin            = continuation_states.data();
     const auto* end              = begin + continuation_capacity;
     if (&sequence >= begin && &sequence < end) {
-        release_continuation_slot_best_effort(static_cast<std::uint32_t>(&sequence - begin));
+        release_continuation_slot_best_effort(static_cast<std::uint32_t>(&sequence - begin), cause);
     }
 }
 
@@ -13309,9 +13258,9 @@ void ProgramImplCore::release_sequence_kv_strict(SequenceState& sequence, bool a
     if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
 }
 
-void ProgramImplCore::release_sequence_kv(SequenceState& sequence) noexcept {
+void ProgramImplCore::release_sequence_kv(SequenceState& sequence, OwnerReleaseCause cause) noexcept {
     if (!sequence.kv) { return; }
-    spill_dying_owner_pages(sequence);  // before any release: pages must be readable
+    spill_dying_owner_pages(sequence, cause);  // before release, while pages remain readable
     unbind_sequence_kv(sequence);
     if (sequence.kv->backend && backend_kv_addresses) {
         (void)backend_kv_addresses->release(*sequence.kv->backend);
@@ -13909,6 +13858,35 @@ void ProgramImplCore::sweep_seam_anchors(
             return l.seq > r.seq;
         });
         for (std::size_t i = kSeamKeepAnchors; i < same.size(); ++i) { drop.push_back(same[i].key); }
+        // Never retire the newest LANDED (indexed) state of the chain: rounds
+        // can submit new anchors faster than the ~154 MiB state image writes
+        // land, so the kept newest two may BOTH be in flight while the only
+        // indexed state is an older one sitting in the drop list. Dropping it
+        // left the state gate blind above an ancient frontier — adoption pinned
+        // at one boundary for hours, every round recomputing the tail, hit
+        // ratio decaying as prompts grew (observed 2026-11-15/16 overnight,
+        // best_E pinned at 96960 while anchor states at 106-111K were
+        // submitted-and-dropped). The preserved landed state rolls forward
+        // naturally: once its successor indexes, the next sweep retires it.
+        if (!drop.empty()) {
+            std::vector<SeamAnchorKey> survivors;
+            bool newest_landed_preserved = false;
+            for (const auto& key : drop) {   // drop is frontier-descending
+                const DiskKVIdentity did{
+                    .lo = key.lo,
+                    .hi = key.hi,
+                    .tag = static_cast<std::uint32_t>(speculative_backend) |
+                           (static_cast<std::uint32_t>(proposal_head) << 8U) |
+                           (static_cast<std::uint32_t>(kv_storage) << 16U),
+                    .frontier = key.frontier};
+                if (!newest_landed_preserved && bridge.state_image_indexed(did)) {
+                    newest_landed_preserved = true;   // keep the newest landed
+                    continue;
+                }
+                survivors.push_back(key);
+            }
+            drop.swap(survivors);
+        }
     }
     for (const auto& key : drop) {
         const DiskKVIdentity id{
@@ -14001,26 +13979,9 @@ ProgramImplCore::advance_prefill(SequenceState& sequence, RequestControl& reques
     }
     const runtime::BeginSummary summary{
         .prompt_tokens        = staged.prompt_tokens,
-        // L3 (disk) restore: on the Root path the admission contract was built
-        // on advertised_base (the probe-selected frontier E) — report it there.
-        // Every other reuse path (PrivateEndpoint, shared, rewrite restore)
-        // keeps reporting staged.base, the reuse admission actually granted.
-        .reused_prompt_tokens =
-            staged.reuse == ReusePath::Root ? staged.advertised_base : staged.base,
+        .reused_prompt_tokens = staged.base,
         .prefix_reuse_path    = staged.reuse};
-    // L3 (disk) restore: a failed seed keeps the admission contract (reusable =
-    // advertised_base = E) while the prefill physically recomputes [0, E).
-    // Those replayed tokens are engine-invisible at every reported step, so
-    // engine's per-step invariant processed <= suffix - computed holds.
-    const std::uint32_t replay_hidden =
-        (staged.base == 0 && staged.advertised_base > staged.base ? staged.advertised_base : 0U);
     std::uint32_t processed_prompt_tokens = 0;
-    // Engine-visible processed tokens: with a failed seed the [0, E) replay is
-    // admission-precounted (reusable = E) and must never be reported as work.
-    const auto reported_processed = [&processed_prompt_tokens, replay_hidden] {
-        return processed_prompt_tokens > replay_hidden ? processed_prompt_tokens - replay_hidden
-                                                       : 0U;
-    };
     const auto started                    = Clock::now();
     try {
         if (staged.next_capture < staged.capture_groups.size() &&
@@ -14247,12 +14208,23 @@ ProgramImplCore::advance_prefill(SequenceState& sequence, RequestControl& reques
                     disk_kv->slot_count(DiskKVKind::StateImage) != 0 &&
                     staged.cursor < sequence.prefix_digests.size()) {
                   try {
-                    // Dedicated spill-state lease: the anchor write must never
-                    // steal the restore-phase buffer of a concurrent seed, and
-                    // the prefill must never wait behind one (busy = skip, the
-                    // round simply re-anchors on a later turn).
+                    // Dedicated spill-state lease, now a two-pair pool: the
+                    // anchor write must never steal the restore-phase buffer
+                    // of a concurrent seed, and pair 2 keeps the per-prefill
+                    // seam from skipping when a proactive/owner spill stage
+                    // holds pair 1 (the old single lease skipped the anchor
+                    // whenever any other writer was mid-D2H). Each pair is
+                    // exclusively leased for the whole D2H+enqueue window,
+                    // so two writers never share one buffer.
                     StateScratchLease::Lease seam_lease = l3_state_spill_lease.try_acquire();
-                    if (seam_lease) {
+                    const qwen3_6::HostStateSlotHandle* seam_scratch =
+                        l3_state_spill_scratch.has_value() ? &*l3_state_spill_scratch : nullptr;
+                    if (!seam_lease) {
+                        seam_lease = l3_state_spill_lease2.try_acquire();
+                        seam_scratch =
+                            l3_state_spill_scratch2.has_value() ? &*l3_state_spill_scratch2 : nullptr;
+                    }
+                    if (seam_lease && seam_scratch != nullptr) {
                         const auto seam_digest = sequence.prefix_digests.at(staged.cursor);
                         const DiskKVIdentity seam{
                             .lo       = seam_digest[0],
@@ -14267,13 +14239,42 @@ ProgramImplCore::advance_prefill(SequenceState& sequence, RequestControl& reques
                             sweep_seam_anchors(*disk_kv, preopener_seam, staged.cursor,
                                                seam_digest, sequence.prefix_digests);
                         } else {
-                            const auto view = host_state_images->writable_view(*l3_state_spill_scratch);
+                            const auto view = host_state_images->writable_view(*seam_scratch);
                             const std::size_t stride = state_images->host_layout().image_bytes;
+                            // Anchor-block forensics: this whole block runs on the
+                            // boundary thread inside prefill_step, and the boundary
+                            // watchdog has historically reported 11-41 s wedges in
+                            // exactly that stage with zero host CPU time (a single
+                            // blocking wait). The two candidate waits are the D2H
+                            // sync below (it drains the WHOLE transfer stream: KV
+                            // restore H2Ds and other anchors included) and the
+                            // reliable-submission fallback inside spill_page_async
+                            // (a saturated ring degrades to a synchronous 146 MiB
+                            // disk write, 30 s deadline). Time both so the next
+                            // occurrence names its wait instead of the stage.
+                            const auto anchor_started = Clock::now();
+                            // Producer dependency is explicit: the anchor bytes
+                            // come from this chunk's prefill kernels on the
+                            // compute stream. Record the boundary event, make
+                            // the transfer stream wait on it, then wait ONLY
+                            // for the copy — the old full
+                            // cudaStreamSynchronize(device.stream) here drained
+                            // every in-flight kernel and made the lease hold
+                            // long enough that the single-lease skip rate
+                            // exploded under load.
+                            seam_d2h_event_.record(device.stream);
+                            seam_d2h_event_.wait(device.transfer_stream);
+                            std::int64_t d2h_ms = 0;
+                            std::int64_t submit_ms = 0;
                             if (view.data != nullptr && view.layout != nullptr &&
                                 state_images->spill_copy_to_host(
                                     state_store->physical_slot(sequence.state.read), view,
-                                    device.stream)) {
-                                const cudaError_t copied = cudaStreamSynchronize(device.stream);
+                                    device.transfer_stream)) {
+                                const cudaError_t copied =
+                                    cudaStreamSynchronize(device.transfer_stream);
+                                d2h_ms = static_cast<std::int64_t>(
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        Clock::now() - anchor_started).count());
                                 if (copied != cudaSuccess) {
                                     disk_kv_logf('E', "l3-seam",
                                                  "copy sync failed: %s | restart required",
@@ -14281,19 +14282,49 @@ ProgramImplCore::advance_prefill(SequenceState& sequence, RequestControl& reques
                                     fflush(stderr);
                                     std::_Exit(70);
                                 }
-                                // Fire-and-forget: the prefill continues while the
-                                // write drains; a follow-up that probes before the
-                                // page lands degrades to the older frontier.
-                                (void)disk_kv->spill_page_async(
-                                    seam, DiskKVKind::StateImage,
-                                    std::span<const std::byte>(view.data, stride),
-                                    /*wait_for_slot=*/false);
-                                disk_kv_logf('I', "l3-seam",
-                                             "anchor submitted | kind=%s frontier=%u digest=%016llx%016llx",
-                                             probe_seam ? "probe" : "preopener",
-                                             staged.cursor,
-                                             (unsigned long long)seam_digest[0],
-                                             (unsigned long long)seam_digest[1]);
+                                const auto submit_started = Clock::now();
+                                // Bounded submission: a saturated ring means the
+                                // disk is already behind on 146 MiB writes (QLC
+                                // folding), and degrading to a synchronous write
+                                // here blocked the boundary - three decode-ready
+                                // requests parked, GPU idle, 11-41 s per event
+                                // (37/39 historical boundary stalls were this
+                                // stage with zero host CPU). A dropped anchor
+                                // only costs the next turn a shallower restore,
+                                // so wait briefly and drop instead.
+                                const bool anchor_ok = disk_kv->spill_page_async_bounded(
+                                        seam, DiskKVKind::StateImage,
+                                        std::span<const std::byte>(view.data, stride),
+                                        std::chrono::milliseconds(200));
+                                submit_ms = static_cast<std::int64_t>(
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        Clock::now() - submit_started).count());
+                                if (d2h_ms + submit_ms >= 500) {
+                                    disk_kv_logf('W', "l3-seam",
+                                                 "slow anchor | kind=%s frontier=%u d2h_ms=%lld "
+                                                 "submit_ms=%lld | boundary blocked",
+                                                 probe_seam ? "probe" : "preopener",
+                                                 staged.cursor,
+                                                 static_cast<long long>(d2h_ms),
+                                                 static_cast<long long>(submit_ms));
+                                }
+                                if (anchor_ok) {
+                                    disk_kv_logf('I', "l3-seam",
+                                                 "anchor submitted | kind=%s frontier=%u digest=%016llx%016llx d2h_ms=%lld submit_ms=%lld",
+                                                 probe_seam ? "probe" : "preopener",
+                                                 staged.cursor,
+                                                 (unsigned long long)seam_digest[0],
+                                                 (unsigned long long)seam_digest[1],
+                                                 static_cast<long long>(d2h_ms),
+                                                 static_cast<long long>(submit_ms));
+                                } else {
+                                    disk_kv_logf('W', "l3-seam",
+                                                 "anchor dropped | kind=%s frontier=%u digest=%016llx%016llx",
+                                                 probe_seam ? "probe" : "preopener",
+                                                 staged.cursor,
+                                                 (unsigned long long)seam_digest[0],
+                                                 (unsigned long long)seam_digest[1]);
+                                }
                                 sweep_seam_anchors(*disk_kv, preopener_seam, staged.cursor,
                                                    seam_digest, sequence.prefix_digests);
                             }
@@ -14318,108 +14349,133 @@ ProgramImplCore::advance_prefill(SequenceState& sequence, RequestControl& reques
                         // free immediately and no ticket lifetime outlives this block.
                         const auto seam_queue_write =
                             [&](const DiskKVIdentity& page_id, DiskKVKind page_kind,
-                                const void* data, std::size_t bytes) {
+                                const void* data, std::size_t bytes) -> bool {
                                 std::vector<std::byte> owned(bytes);
                                 std::memcpy(owned.data(), data, bytes);
-                                (void)disk_kv->try_submit_owned(page_id, page_kind, owned);
+                                if (disk_kv->try_submit_owned_priority(page_id, page_kind, owned)) {
+                                    return true;
+                                }
+                                // Priority cap (256) reached on a large cold prefill:
+                                // spill overflow into the ordinary write lane instead
+                                // of silently dropping pages and digging chain holes.
+                                return static_cast<bool>(
+                                    disk_kv->try_submit_owned(page_id, page_kind, owned));
                             };
-                        const auto spill_one_seam_page =
+                        const auto spill_seam_range =
                             [&](auto* addresses, auto address, auto* pages, std::size_t stride,
-                                DiskKVKind kind, std::uint32_t frontier, const auto& digest,
+                                DiskKVKind kind, std::uint32_t begin_page, std::uint32_t full_pages,
+                                std::uint32_t tail_frontier, const auto& tail_digest,
                                 auto& scratch) {
-                                if (addresses == nullptr || pages == nullptr || !scratch) {
-                                    return;
+                                if (addresses == nullptr || pages == nullptr || !scratch) { return; }
+                                const std::uint32_t page_size =
+                                    static_cast<std::uint32_t>(kPagedKVPageSize);
+                                const std::uint32_t mapped = addresses->mapped_pages(address);
+                                struct SeamEntry {
+                                    DiskKVIdentity id;
+                                    LogicalKVPageHandle logical;
+                                    bool active_writer = false;
+                                };
+                                std::vector<SeamEntry> pending_d2h;
+                                std::vector<DeviceKVPageHandle> d2h_physical;
+                                pending_d2h.reserve(kSpillBatchMax);
+                                d2h_physical.reserve(kSpillBatchMax);
+                                bool queue_saturated = false;
+                                const auto flush_d2h = [&]() {
+                                    if (pending_d2h.empty()) { return; }
+                                    const std::uint32_t count =
+                                        static_cast<std::uint32_t>(pending_d2h.size());
+                                    const auto dst =
+                                        host_kv_arena->writable_view(*scratch).subview(0, count);
+                                    const bool copied =
+                                        dst.data() != nullptr &&
+                                        pages->physical_pool().spill_copy_to_host(
+                                            std::span<const DeviceKVPageHandle>(
+                                                d2h_physical.data(), d2h_physical.size()),
+                                            dst, device.transfer_stream);
+                                    const cudaError_t status =
+                                        copied ? cudaStreamSynchronize(device.transfer_stream)
+                                               : cudaErrorUnknown;
+                                    for (const auto& e : pending_d2h) {
+                                        pages->unpin_source(e.logical);
+                                    }
+                                    if (status == cudaSuccess) {
+                                        for (std::uint32_t i = 0; i < count; ++i) {
+                                            const auto view = dst.subview(i, 1);
+                                            if (!seam_queue_write(pending_d2h[i].id, kind,
+                                                                  view.data(), stride)) {
+                                                queue_saturated = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    pending_d2h.clear();
+                                    d2h_physical.clear();
+                                };
+                                const auto handle_page = [&](std::uint32_t frontier,
+                                                             const auto& digest) {
+                                    if (queue_saturated || frontier == 0) { return; }
+                                    const DiskKVIdentity id{.lo       = digest[0],
+                                                            .hi       = digest[1],
+                                                            .tag      = seam.tag,
+                                                            .frontier = frontier};
+                                    if (disk_kv->contains(id, kind)) {
+                                        (void)disk_kv->touch_lru(id, kind);
+                                        return;
+                                    }
+                                    const std::uint32_t page = (frontier - 1U) / page_size;
+                                    if (page >= mapped) { return; }
+                                    const auto logical = addresses->logical_page(address, page);
+                                    const bool active_writer =
+                                        pages->writer_references(logical) != 0;
+                                    if (!active_writer && pages->host_resident(logical)) {
+                                        const auto replica = pages->host_replica(logical);
+                                        const auto view = host_kv_extents->view(replica.extent)
+                                                              .subview(replica.page_offset, 1);
+                                        if (view.data() != nullptr &&
+                                            !seam_queue_write(id, kind, view.data(), stride)) {
+                                            queue_saturated = true;
+                                        }
+                                        return;
+                                    }
+                                    if (!pages->device_resident(logical)) { return; }
+                                    const bool pinnable = active_writer
+                                                              ? pages->can_pin_active_source(logical)
+                                                              : pages->can_pin_source(logical);
+                                    if (!pinnable) { return; }
+                                    pages->pin_source(logical);
+                                    pending_d2h.push_back(SeamEntry{id, logical, active_writer});
+                                    d2h_physical.push_back(pages->physical(logical));
+                                    if (pending_d2h.size() >= kSpillBatchMax) { flush_d2h(); }
+                                };
+                                for (std::uint32_t p = begin_page; p < full_pages && !queue_saturated; ++p) {
+                                    const std::uint32_t frontier = (p + 1U) * page_size;
+                                    handle_page(frontier, sequence.prefix_digests.at(frontier));
                                 }
-                                const DiskKVIdentity id{.lo       = digest[0],
-                                                        .hi       = digest[1],
-                                                        .tag      = seam.tag,
-                                                        .frontier = frontier};
-                                if (disk_kv->contains(id, kind)) {
-                                    disk_kv->touch(id, kind);
-                                    return;
+                                if (!queue_saturated) {
+                                    handle_page(tail_frontier, tail_digest);
                                 }
-                                // The chain entry for the page holding tokens up to `frontier`
-                                // is keyed at that page-end frontier: page (frontier-1)/size
-                                // covers both aligned ends and the unaligned tail.
-                                const std::uint32_t page =
-                                    (frontier - 1U) / static_cast<std::uint32_t>(kPagedKVPageSize);
-                                if (page >= addresses->mapped_pages(address)) { return; }
-                                const auto logical = addresses->logical_page(address, page);
-                                // Mid-prefill this sequence is the sole writer of the pages it
-                                // computed (writer_references == 1): those pin through the
-                                // active-source variant and must be read from the Device
-                                // replica (any host replica is stale). Restored immutable
-                                // pages (writers == 0) pin through the plain variant and may
-                                // be read from a current host replica. One unpinnable page
-                                // only skips itself.
-                                const bool active_writer =
-                                    pages->writer_references(logical) != 0;
-                                if (!active_writer && pages->host_resident(logical)) {
-                                    const auto replica = pages->host_replica(logical);
-                                    const auto view = host_kv_extents->view(replica.extent)
-                                                          .subview(replica.page_offset, 1);
-                                    if (view.data() == nullptr) { return; }
-                                    seam_queue_write(id, kind, view.data(), stride);
-                                    return;
-                                }
-                                if (!pages->device_resident(logical)) { return; }
-                                const bool pinnable = active_writer
-                                                          ? pages->can_pin_active_source(logical)
-                                                          : pages->can_pin_source(logical);
-                                if (!pinnable) { return; }
-                                const auto destination =
-                                    host_kv_arena->writable_view(*scratch).subview(0, 1);
-                                if (destination.data() == nullptr) { return; }
-                                pages->pin_source(logical);
-                                const std::array device_page{pages->physical(logical)};
-                                const bool copied =
-                                    pages->physical_pool().spill_copy_to_host(
-                                        std::span<const decltype(pages->physical(logical))>(
-                                            device_page.data(), device_page.size()),
-                                        destination, device.transfer_stream);
-                                const cudaError_t status =
-                                    copied ? cudaStreamSynchronize(device.transfer_stream)
-                                           : cudaErrorUnknown;
-                                pages->unpin_source(logical);
-                                if (status != cudaSuccess) { return; }
-                                seam_queue_write(id, kind, destination.data(), stride);
+                                flush_d2h();
                             };
                         if ((preopener_seam || probe_seam) && sequence.kv) {
                             const std::uint32_t page_size =
                                 static_cast<std::uint32_t>(kPagedKVPageSize);
                             const std::uint32_t begin_page = staged.base / page_size;
                             const std::uint32_t full_pages = staged.cursor / page_size;
-                            for (std::uint32_t p = begin_page; p < full_pages; ++p) {
-                                const std::uint32_t frontier = (p + 1) * page_size;
-                                spill_one_seam_page(
-                                    text_kv_addresses.get(), sequence.kv->text,
-                                    text_kv_pages.get(), text_host_kv_page_stride,
-                                    DiskKVKind::MainKV, frontier,
-                                    sequence.prefix_digests.at(frontier), l3_seam_scratch);
-                            }
-                            spill_one_seam_page(
-                                text_kv_addresses.get(), sequence.kv->text, text_kv_pages.get(),
-                                text_host_kv_page_stride, DiskKVKind::MainKV, staged.cursor,
-                                seam_digest, l3_seam_scratch);
+                            spill_seam_range(
+                                text_kv_addresses.get(), sequence.kv->text,
+                                text_kv_pages.get(), text_host_kv_page_stride,
+                                DiskKVKind::MainKV, begin_page, full_pages,
+                                staged.cursor, seam_digest, l3_seam_scratch);
                             if (sequence.kv->backend && backend_kv_pages &&
                                 speculative_backend != SpeculativeBackend::None) {
                                 const std::uint32_t bfrontier =
                                     backend_frontier_at(speculative_backend, staged.cursor);
                                 const std::uint32_t bfull_pages = bfrontier / page_size;
-                                for (std::uint32_t p = begin_page; p < bfull_pages; ++p) {
-                                    const std::uint32_t frontier = (p + 1) * page_size;
-                                    spill_one_seam_page(
-                                        backend_kv_addresses.get(), *sequence.kv->backend,
-                                        backend_kv_pages.get(), backend_host_kv_page_stride,
-                                        DiskKVKind::BackendKV, frontier,
-                                        sequence.prefix_digests.at(frontier),
-                                        l3_seam_backend_scratch);
-                                }
-                                spill_one_seam_page(
+                                spill_seam_range(
                                     backend_kv_addresses.get(), *sequence.kv->backend,
                                     backend_kv_pages.get(), backend_host_kv_page_stride,
-                                    DiskKVKind::BackendKV, bfrontier,
-                                    sequence.prefix_digests.at(bfrontier),
+                                    DiskKVKind::BackendKV, begin_page, bfull_pages,
+                                    bfrontier, sequence.prefix_digests.at(bfrontier),
                                     l3_seam_backend_scratch);
                             }
                         }
@@ -14438,7 +14494,7 @@ ProgramImplCore::advance_prefill(SequenceState& sequence, RequestControl& reques
                         staged.pending_capture_offer = next_capture_offer_id_;
                         return runtime::PrefillStepResult{
                             .summary                 = summary,
-                            .processed_prompt_tokens = reported_processed(),
+                            .processed_prompt_tokens = processed_prompt_tokens,
                             .timing                  = timing.finish(),
                         };
                     }
@@ -14456,7 +14512,7 @@ ProgramImplCore::advance_prefill(SequenceState& sequence, RequestControl& reques
                     std::chrono::duration<double>(Clock::now() - started).count();
                 return runtime::PrefillStepResult{
                     .summary                 = summary,
-                    .processed_prompt_tokens = reported_processed(),
+                    .processed_prompt_tokens = processed_prompt_tokens,
                     .timing                  = timing.finish(),
                 };
             }
@@ -14560,7 +14616,7 @@ ProgramImplCore::advance_prefill(SequenceState& sequence, RequestControl& reques
         return runtime::PrefillStepResult{
             .summary = summary,
             .round   = runtime::GeneratedRound{.tokens = std::span<const TokenId>(host_tokens, 1)},
-            .processed_prompt_tokens = reported_processed(),
+            .processed_prompt_tokens = processed_prompt_tokens,
             .complete                = true,
             .timing                  = timing.finish(),
             .next_token_top_logprobs = std::move(next_token_top_logprobs),

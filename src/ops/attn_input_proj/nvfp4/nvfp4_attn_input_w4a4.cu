@@ -10,7 +10,7 @@
 #include <cstdint>
 
 namespace ninfer::ops::detail {
-namespace {
+namespace ninfer_anon_nvfp4_attn_input_w4a4 {
 
 using Geometry = Nvfp4AttnInputGeometry;
 

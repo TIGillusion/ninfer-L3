@@ -20,11 +20,39 @@
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
+#include <cstdlib>
 #include <functional>
 #include <string>
+#ifdef _WIN32
+#include "core/posix_shim.h"
+#include <sys/timeb.h>
+#else
 #include <sys/time.h>
+#endif
 
 namespace ninfer {
+
+// Minimum severity actually rendered, from NINFER_L3_LOG_MIN ('D'|'I'|'W'|'E').
+// Default 'I' preserves the historical always-log behavior; set 'W' in quiet
+// production to silence the INFO diagnostic stream (per-event l3-* records)
+// while WARN/ERROR anomalies still surface. Serve-level operational lines
+// (throughput summaries, request done records) do not flow through here.
+inline char disk_kv_log_min_level() noexcept {
+    static const char level = [] {
+        const char* s = std::getenv("NINFER_L3_LOG_MIN");
+        return (s != nullptr && s[0] != '\0') ? s[0] : 'I';
+    }();
+    return level;
+}
+
+inline int disk_kv_log_rank(char severity) noexcept {
+    switch (severity) {
+    case 'D': return 0;
+    case 'W': return 2;
+    case 'E': return 3;
+    default:  return 1;   // 'I'
+    }
+}
 
 using DiskKvLogSink =
     std::function<void(char severity, const char* component, const std::string& msg)>;
@@ -52,11 +80,16 @@ inline const char* disk_kv_log_level_name(char severity) noexcept {
 // Default renderer: engine-style "timestamp LEVEL [component] msg" on stderr.
 // The sink, when installed, fully replaces this rendering.
 inline void disk_kv_log(char severity, const char* component, const std::string& msg) {
+    if (disk_kv_log_rank(severity) < disk_kv_log_rank(disk_kv_log_min_level())) { return; }
     if (auto& sink = disk_kv_log_sink(); sink) {
         sink(severity, component, msg);
         return;
     }
+#ifdef _WIN32
+    ninfer_win32_posix_timeval tv{};
+#else
     ::timeval tv{};
+#endif
     ::gettimeofday(&tv, nullptr);
     std::time_t wall = static_cast<std::time_t>(tv.tv_sec);
     std::tm local{};

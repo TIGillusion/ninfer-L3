@@ -19,11 +19,15 @@ SequencePlan<Variant>::SequencePlan(
     : impl_(std::move(impl)) {}
 
 template <>
-SequencePlan<Variant>::SequencePlan(SequencePlan&&) noexcept = default;
+SequencePlan<Variant>::SequencePlan(SequencePlan&& other) noexcept
+    : impl_(std::move(other.impl_)) {}
 template <>
-SequencePlan<Variant>& SequencePlan<Variant>::operator=(SequencePlan&&) noexcept = default;
+SequencePlan<Variant>& SequencePlan<Variant>::operator=(SequencePlan&& other) noexcept {
+    impl_ = std::move(other.impl_);
+    return *this;
+}
 template <>
-SequencePlan<Variant>::~SequencePlan() = default;
+SequencePlan<Variant>::~SequencePlan() {}
 
 template <>
 std::uint32_t SequencePlan<Variant>::capacity() const noexcept {
@@ -56,11 +60,15 @@ SequencePlanner<Variant>::SequencePlanner(
     : impl_(std::move(impl)) {}
 
 template <>
-SequencePlanner<Variant>::SequencePlanner(SequencePlanner&&) noexcept = default;
+SequencePlanner<Variant>::SequencePlanner(SequencePlanner&& other) noexcept
+    : impl_(std::move(other.impl_)) {}
 template <>
-SequencePlanner<Variant>& SequencePlanner<Variant>::operator=(SequencePlanner&&) noexcept = default;
+SequencePlanner<Variant>& SequencePlanner<Variant>::operator=(SequencePlanner&& other) noexcept {
+    impl_ = std::move(other.impl_);
+    return *this;
+}
 template <>
-SequencePlanner<Variant>::~SequencePlanner() = default;
+SequencePlanner<Variant>::~SequencePlanner() {}
 
 template <>
 const runtime::SequenceCapacityCurve& SequencePlanner<Variant>::capacity_curve() const noexcept {
@@ -81,11 +89,15 @@ RequestBasePlan<Variant>::RequestBasePlan(
     : impl_(std::move(impl)) {}
 
 template <>
-RequestBasePlan<Variant>::RequestBasePlan(RequestBasePlan&&) noexcept = default;
+RequestBasePlan<Variant>::RequestBasePlan(RequestBasePlan&& other) noexcept
+    : impl_(std::move(other.impl_)) {}
 template <>
-RequestBasePlan<Variant>& RequestBasePlan<Variant>::operator=(RequestBasePlan&&) noexcept = default;
+RequestBasePlan<Variant>& RequestBasePlan<Variant>::operator=(RequestBasePlan&& other) noexcept {
+    impl_ = std::move(other.impl_);
+    return *this;
+}
 template <>
-RequestBasePlan<Variant>::~RequestBasePlan() = default;
+RequestBasePlan<Variant>::~RequestBasePlan() {}
 
 template <>
 const runtime::RequestPlanSummary& RequestBasePlan<Variant>::summary() const noexcept {
@@ -136,21 +148,29 @@ PressurePlanningSession<Variant>::PressurePlanningSession(PressurePlanningSessio
 
 template <>
 PressurePlanningSession<Variant>&
-PressurePlanningSession<Variant>::operator=(PressurePlanningSession&&) noexcept = default;
+PressurePlanningSession<Variant>::operator=(PressurePlanningSession&& other) noexcept {
+    impl_ = std::move(other.impl_);
+    return *this;
+}
 
 template <>
-PressurePlanningSession<Variant>::~PressurePlanningSession() = default;
+PressurePlanningSession<Variant>::~PressurePlanningSession() {}
 
 template <>
 CapturePressurePlanningSession<Variant>::CapturePressurePlanningSession(
-    CapturePressurePlanningSession&&) noexcept = default;
+    CapturePressurePlanningSession&& other) noexcept
+    : candidate_(std::move(other.candidate_)), session_(std::move(other.session_)) {}
 
 template <>
 CapturePressurePlanningSession<Variant>& CapturePressurePlanningSession<Variant>::operator=(
-    CapturePressurePlanningSession&&) noexcept = default;
+    CapturePressurePlanningSession&& other) noexcept {
+    candidate_ = std::move(other.candidate_);
+    session_ = std::move(other.session_);
+    return *this;
+}
 
 template <>
-CapturePressurePlanningSession<Variant>::~CapturePressurePlanningSession() = default;
+CapturePressurePlanningSession<Variant>::~CapturePressurePlanningSession() {}
 
 template <>
 PressureTargetHandle
@@ -287,7 +307,7 @@ Program<Variant>::Program(std::unique_ptr<detail::ProgramImpl<Variant>> impl) no
     : impl_(std::move(impl)) {}
 
 template <>
-Program<Variant>::~Program() noexcept = default;
+Program<Variant>::~Program() noexcept {}
 
 template <>
 RequestBasePlan<Variant>
@@ -378,7 +398,7 @@ Program<Variant>::start_resource_transaction(ResourcePlan<Variant>&& plan, Prepa
 template <>
 std::optional<PersistentBackfillProof<Variant>> Program<Variant>::prove_persistent_backfill(
     const RequestBasePlan<Variant>& blocked_head, const ResourcePlan<Variant>& candidate,
-    std::span<const SequenceHandle<Variant>> persistent_borrowers) const {
+    std::span<const runtime::LaneId> persistent_borrowers) const {
     if (candidate.revision_.value == 0 || candidate.revision_ != impl_->resource_revision() ||
         !impl_->persistent_backfill_safe(blocked_head, candidate.admission_,
                                          persistent_borrowers)) {
@@ -389,14 +409,8 @@ std::optional<PersistentBackfillProof<Variant>> Program<Variant>::prove_persiste
 
 template <>
 ContextTransactionProgress<Variant>
-Program<Variant>::progress_context_transaction(runtime::CancellationFlagView cancellation,
-                                               std::uint32_t decode_ready) {
-    return impl_->progress_context_transaction(cancellation, decode_ready);
-}
-
-template <>
-void Program<Variant>::prime_disk_probe(RequestBasePlan<Variant>& base) {
-    impl_->prime_disk_probe(*base.impl_);
+Program<Variant>::progress_context_transaction(runtime::CancellationFlagView cancellation) {
+    return impl_->progress_context_transaction(cancellation);
 }
 
 template <>
@@ -420,8 +434,13 @@ bool Program<Variant>::has_context_transaction() const noexcept {
 }
 
 template <>
-bool Program<Variant>::materialization_slot_free() const noexcept {
-    return impl_->materialization_slot_free();
+bool Program<Variant>::pressure_planning_startable() const noexcept {
+    return impl_->pressure_planning_startable();
+}
+
+template <>
+bool Program<Variant>::materialization_reservable() const noexcept {
+    return impl_->materialization_reservable();
 }
 template <>
 std::uint32_t Program<Variant>::free_materialization_slot() const noexcept {
